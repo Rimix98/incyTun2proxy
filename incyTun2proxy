@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# incyTun2proxy: turns any proxy into a system-wide tunnel (tun2proxy).
+#
+# Quick start:
+#   sudo ./incyTun2proxy install socks5://127.0.0.1:10808
+#       one command: installs the script, saves the proxy and enables
+#       autostart (the tunnel comes up automatically when the VPN is up)
+#
+# Everyday use:
+#   incyTun2proxy on [PROXY]   enable; without an argument uses the saved proxy
+#   incyTun2proxy off          disable (autostart will not re-enable it
+#                           until the VPN reconnects or `on` is run)
+#   incyTun2proxy toggle       toggle
+#   incyTun2proxy status [--json] state and checks (--json: for scripts)
+#   incyTun2proxy set [PROXY]  remember the default proxy (prompts without an argument)
+#   incyTun2proxy restart      restart the tunnel without touching zapret
+#   incyTun2proxy repair       recover networking after a failure (tun, routes, watchdogs)
+#   incyTun2proxy log [-f|--clear] log (/var/log/incyTun2proxy.log); -f follow, --clear truncate
+#   incyTun2proxy doctor       check that everything required is installed
+#   incyTun2proxy update       update tun2proxy and migrate settings to the new version
+#
+# Autostart:
+#   incyTun2proxy install [PROXY] [--no-start]   install and enable autostart
+#   incyTun2proxy autostart on|off|status         enable/disable autostart
+#   incyTun2proxy uninstall [--purge]             remove everything (--purge: settings too)
+#
+# Updating tun2proxy:
+#   incyTun2proxy update                 download the latest version from GitHub, replace
+#                                     the binary, migrate settings and restart
+#   incyTun2proxy update --check         only check whether a new version exists
+#   incyTun2proxy update --rollback      restore the previous version
+#
+# Internal: daemon (autostart loop), _off, is-on, vpn-up.
+#
+# PROXY accepts short forms:
+#   10808                  = socks5://127.0.0.1:10808
+#   1.2.3.4:1080           = socks5://1.2.3.4:1080
+#   socks5://user:pass@1.2.3.4:1080, socks4://host:port, http://host:3128 as is.
+# Special characters in login and password (@ / :) must be percent-encoded (@ = %40).
+#
+# How the script avoids loops (the proxy must not go through the tunnel itself):
+#   * local proxy (127.0.0.1 / localhost): the script finds the process listening
+#     on the port (incy, etc.), takes the addresses it is connected to and excludes
+#     them from the tunnel. New addresses (another server) are found within a second.
+#   * remote proxy: its address is excluded (the domain is resolved to IPv4).
+#
+# Resilience measures:
+#   * tun2proxy session limit raised from 200 to 65536;
+#   * new local proxy server addresses are picked up frequently (including while
+#     the tunnel starts) and remembered across restarts so client connections
+#     do not loop in the tunnel or exceed the session limit;
+#   * not only the proxy is checked, but the tunnel itself; if the tunnel hangs while
+#     the proxy is alive, it is restarted (at most 3 times per 5 minutes);
+#   * bypass routes are restored when the gateway or interface changes;
+#   * if the proxy stays gone or restarts do not help, the tunnel is turned off
+#     and internet returns directly;
+#   * all enable/disable operations are locked.
+#
+# The script will ask for sudo itself.
+set -u
+
+# Entry point: locates and sources modules, then calls main.
+SELF="${INCYTUN2PROXY_SELF:-$(readlink -f "${BASH_SOURCE[0]}")}"
+INCYTUN2PROXY_SELF="$SELF"
+_incytun2proxy_script_dir="$(cd -- "$(dirname -- "$SELF")" && pwd -P)"
+
+_incytun2proxy_find_lib() {
+  local c
+  for c in "${INCYTUN2PROXY_LIB:-}" "$_incytun2proxy_script_dir/lib" \
+           "$_incytun2proxy_script_dir/../lib/incyTun2proxy" "/usr/local/lib/incyTun2proxy"; do
+    [[ -n $c && -f $c/common.sh ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+LIB_DIR="$(_incytun2proxy_find_lib)" || {
+  printf 'incyTun2proxy: lib module directory not found (expected next to the script or in /usr/local/lib/incyTun2proxy)\n' >&2
+  exit 1
+}
+unset _incytun2proxy_script_dir
+
+for _incytun2proxy_module in common config net routes zapret tunnel update commands system; do
+  # shellcheck source=/dev/null
+  source "$LIB_DIR/$_incytun2proxy_module.sh"
+done
+unset _incytun2proxy_module
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
