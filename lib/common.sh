@@ -57,16 +57,6 @@ UNIT_FILE="$UNIT_DIR/$UNIT_NAME"
 SHARE_DIR="${INCYTUN2PROXY_SHARE:-/usr/local/share}"
 INSTALL_LIB_DIR="${INCYTUN2PROXY_INSTALL_LIB_DIR:-/usr/local/lib/incyTun2proxy}"
 
-# Old proxy-mode installation, migrated automatically by `install`.
-OLD_BIN="${INCYTUN2PROXY_OLD_BIN:-/usr/local/bin/proxy-mode}"
-OLD_AUTO_BIN="${INCYTUN2PROXY_OLD_AUTO_BIN:-/usr/local/bin/proxy-mode-auto}"
-OLD_UNIT_NAME="proxy-mode-auto.service"
-OLD_UNIT_FILE="${INCYTUN2PROXY_OLD_UNIT_FILE:-$UNIT_DIR/$OLD_UNIT_NAME}"
-OLD_CONF="${INCYTUN2PROXY_OLD_CONF:-/etc/proxy-mode.conf}"
-OLD_STATE_DIR="${INCYTUN2PROXY_OLD_STATE_DIR:-/run/proxy-mode}"
-OLD_LOG="${INCYTUN2PROXY_OLD_LOG:-/var/log/proxy-mode.log}"
-OLD_LIB_DIR="${INCYTUN2PROXY_OLD_LIB_DIR:-/usr/local/lib/proxy-mode}"
-
 # Where `update` installs its tun2proxy binary and keeps the backup.
 T2P_TARGET_DIR="${INCYTUN2PROXY_T2P_DIR:-/usr/local/bin}"
 T2P_TARGET="$T2P_TARGET_DIR/tun2proxy-bin"

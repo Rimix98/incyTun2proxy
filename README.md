@@ -70,10 +70,6 @@ The entrypoint searches for modules in this order:
 `$INCYTUN2PROXY_LIB`, `<script dir>/lib`, `<script dir>/../lib/incyTun2proxy`,
 `/usr/local/lib/incyTun2proxy`.
 
-When upgrading from the old `proxy-mode` name, `install` stops and removes the old
-service, migrates `/etc/proxy-mode.conf`, `/var/log/proxy-mode.log` and known proxy
-addresses into the new paths, and removes the old binary, modules and completions.
-
 ## Development
 
 Run syntax checks and regression tests without root:

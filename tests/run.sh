@@ -15,13 +15,6 @@ export INCYTUN2PROXY_COMPAT_AUTO="$TMP/install/bin/incyTun2proxy-auto"
 export INCYTUN2PROXY_UNIT_DIR="$TMP/unit"
 export INCYTUN2PROXY_SHARE="$TMP/share"
 export INCYTUN2PROXY_INSTALL_LIB_DIR="$TMP/install/lib/incyTun2proxy"
-export INCYTUN2PROXY_OLD_BIN="$TMP/old/bin/proxy-mode"
-export INCYTUN2PROXY_OLD_AUTO_BIN="$TMP/old/bin/proxy-mode-auto"
-export INCYTUN2PROXY_OLD_UNIT_FILE="$TMP/unit/proxy-mode-auto.service"
-export INCYTUN2PROXY_OLD_CONF="$TMP/old/etc/proxy-mode.conf"
-export INCYTUN2PROXY_OLD_STATE_DIR="$TMP/old/run/proxy-mode"
-export INCYTUN2PROXY_OLD_LOG="$TMP/old/log/proxy-mode.log"
-export INCYTUN2PROXY_OLD_LIB_DIR="$TMP/old/lib/proxy-mode"
 export IP_LOG="$TMP/ip.log"
 mkdir -p "$INCYTUN2PROXY_STATE_DIR" "$TMP/bin"
 : > "$IP_LOG"
@@ -348,31 +341,6 @@ cmd_repair >/dev/null 2>&1
 [[ ! -e $PID_FILE && ! -e $ACTIVE_FILE && ! -e $WD_FILE ]] || fail "repair left stale pids"
 [[ -s $KNOWN_FILE ]] || fail "repair dropped known addresses"
 pass "repair clears stale runtime state and preserves known addresses"
-
-# --- install migrates old proxy-mode files ---------------------------------
-rm -f "$INSTALL_BIN" "$UNIT_FILE" "$CONF_FILE" "$LOG_FILE" "$LOG_FILE.1"
-rm -rf "$STATE_DIR" "$INSTALL_LIB_DIR"
-mkdir -p "$(dirname "$OLD_BIN")" "$(dirname "$OLD_CONF")" "$(dirname "$OLD_LOG")" \
-         "$OLD_STATE_DIR" "$OLD_LIB_DIR" "$UNIT_DIR" "$SHARE_DIR/bash-completion/completions"
-printf '#!/bin/sh\n' > "$OLD_BIN"
-printf '#!/bin/sh\n' > "$OLD_AUTO_BIN"
-printf 'PROXY_URL=socks5://127.0.0.1:10808\n' > "$OLD_CONF"
-printf '192.0.2.10/32\n' > "$OLD_STATE_DIR/known.addrs"
-printf 'old log line\n' > "$OLD_LOG"
-printf '[Unit]\n' > "$OLD_UNIT_FILE"
-printf '# old completion\n' > "$SHARE_DIR/bash-completion/completions/proxy-mode"
-cmd_install --no-start >/dev/null 2>&1
-[[ ! -e $OLD_BIN && ! -e $OLD_AUTO_BIN && ! -e $OLD_UNIT_FILE && ! -e $OLD_CONF ]] \
-  || fail "install did not remove old proxy-mode files"
-[[ ! -e $OLD_LOG && ! -e $OLD_STATE_DIR && ! -e $OLD_LIB_DIR ]] \
-  || fail "install did not remove old log/state/lib"
-[[ ! -e "$SHARE_DIR/bash-completion/completions/proxy-mode" ]] \
-  || fail "install did not remove old completion"
-assert_eq "$(conf_get PROXY_URL)" "socks5://127.0.0.1:10808"
-grep -qxF '192.0.2.10/32' "$KNOWN_FILE" || fail "install did not migrate known addresses"
-grep -q 'old log line' "$LOG_FILE" || fail "install did not migrate the log"
-[[ -f $INSTALL_BIN && -f $UNIT_FILE ]] || fail "install did not create new files"
-pass "install migrates old proxy-mode installation"
 
 # --- uninstall --purge removes state as well -----------------------------
 mkdir -p "$(dirname "$INSTALL_BIN")" "$(dirname "$UNIT_FILE")" "$SHARE_DIR"

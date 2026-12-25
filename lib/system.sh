@@ -67,82 +67,6 @@ remove_completions() {
         "$SHARE_DIR/fish/vendor_completions.d/incyTun2proxy.fish"
 }
 
-remove_old_completions() {
-  rm -f "$SHARE_DIR/bash-completion/completions/proxy-mode" \
-        "$SHARE_DIR/zsh/site-functions/_proxy-mode" \
-        "$SHARE_DIR/fish/vendor_completions.d/proxy-mode.fish"
-}
-
-legacy_install_present() {
-  [[ -e $OLD_BIN || -L $OLD_BIN || -e $OLD_AUTO_BIN || -L $OLD_AUTO_BIN ||
-     -f $OLD_UNIT_FILE || -f $OLD_CONF || -f $OLD_LOG || -f $OLD_LOG.1 ||
-     -d $OLD_STATE_DIR || -d $OLD_LIB_DIR ||
-     -f "$SHARE_DIR/bash-completion/completions/proxy-mode" ||
-     -f "$SHARE_DIR/zsh/site-functions/_proxy-mode" ||
-     -f "$SHARE_DIR/fish/vendor_completions.d/proxy-mode.fish" ]]
-}
-
-# Stop and remove the old proxy-mode service. Must run before deleting its binary:
-# the unit runs `proxy-mode _off` on stop to clean up the tunnel.
-stop_legacy_service() {
-  [[ -f $OLD_UNIT_FILE ]] || return 0
-  systemctl disable --now "$OLD_UNIT_NAME" >/dev/null 2>&1 || true
-  rm -f "$OLD_UNIT_FILE"
-  systemctl daemon-reload 2>/dev/null || true
-}
-
-# Migrate settings, log, known proxy addresses and autostart from the old
-# `proxy-mode` installation, then remove the old files.
-migrate_legacy_install() {
-  legacy_install_present || return 0
-  log "migrating old proxy-mode installation..."
-  stop_legacy_service
-
-  if [[ -f $OLD_CONF ]]; then
-    if [[ ! -f $CONF_FILE ]]; then
-      install -Dm600 "$OLD_CONF" "$CONF_FILE"
-      ok "settings migrated: $CONF_FILE"
-    else
-      warn "keeping existing $CONF_FILE; removing old $OLD_CONF"
-    fi
-    rm -f "$OLD_CONF"
-  fi
-
-  if [[ -f $OLD_STATE_DIR/known.addrs ]]; then
-    mkdir -p "$STATE_DIR"
-    if [[ ! -f $KNOWN_FILE ]]; then
-      install -m0644 "$OLD_STATE_DIR/known.addrs" "$KNOWN_FILE"
-    else
-      local line
-      while IFS= read -r line; do
-        state_add_line "$KNOWN_FILE" "$line"
-      done < "$OLD_STATE_DIR/known.addrs"
-    fi
-  fi
-
-  if [[ -f $OLD_LOG ]]; then
-    mkdir -p "$(dirname "$LOG_FILE")"
-    if [[ ! -f $LOG_FILE ]]; then
-      mv -f "$OLD_LOG" "$LOG_FILE"
-    else
-      cat "$OLD_LOG" >> "$LOG_FILE" || true
-      rm -f "$OLD_LOG"
-    fi
-  fi
-  if [[ -f $OLD_LOG.1 ]]; then
-    if [[ ! -e $LOG_FILE.1 ]]; then
-      mv -f "$OLD_LOG.1" "$LOG_FILE.1"
-    else
-      rm -f "$OLD_LOG.1"
-    fi
-  fi
-
-  rm -rf "$OLD_STATE_DIR" "$OLD_LIB_DIR"
-  rm -f "$OLD_BIN" "$OLD_AUTO_BIN"
-  remove_old_completions
-  ok "old proxy-mode installation removed"
-}
-
 write_unit() {
   mkdir -p "$(dirname "$UNIT_FILE")"
   cat > "$UNIT_FILE" <<EOF
@@ -174,13 +98,9 @@ cmd_install() {
     esac
   done
   command -v systemctl &>/dev/null || die "systemd is required (systemctl not found)"
+
   if [[ -n $url ]]; then
     parse_url "$url" || exit 1
-  fi
-
-  migrate_legacy_install
-
-  if [[ -n $url ]]; then
     conf_put PROXY_URL "$PROXY_URL"
     ok "proxy saved: $(mask_url "$PROXY_URL")"
   fi
@@ -239,16 +159,6 @@ cmd_uninstall() {
   rm -f "$UNIT_FILE"
   systemctl daemon-reload 2>/dev/null || true
   remove_completions
-  legacy_install_present && {
-    stop_legacy_service
-    if (( purge )); then
-      rm -f "$OLD_CONF" "$OLD_LOG" "$OLD_LOG.1"
-      rm -rf "$OLD_STATE_DIR"
-    fi
-    rm -f "$OLD_BIN" "$OLD_AUTO_BIN"
-    rm -rf "$OLD_LIB_DIR"
-    remove_old_completions
-  }
   [[ -e $COMPAT_AUTO ]] && rm -f "$COMPAT_AUTO"
   if (( purge )); then
     rm -f "$CONF_FILE" "$LOG_FILE" "$LOG_FILE.1"
