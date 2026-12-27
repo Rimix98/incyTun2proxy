@@ -77,9 +77,9 @@ wait_net() {
 }
 
 t2p_running() {
-  local pid=""
-  { read -r pid < "$PID_FILE"; } 2>/dev/null
-  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null
+  local pid="" start=""
+  { IFS= read -r pid; IFS= read -r start; } < "$PID_FILE" 2>/dev/null || true
+  pid_running "$pid" "$start"
 }
 
 # ---------- local proxy server address discovery ----------
@@ -154,5 +154,6 @@ t2p_session_count() {
   local pid=""
   { read -r pid < "$PID_FILE"; } 2>/dev/null
   [[ -n $pid ]] || { printf '0'; return 0; }
+  t2p_running || { printf '0'; return 0; }
   ss -tnpH 2>/dev/null | grep -c "pid=$pid," || true
 }

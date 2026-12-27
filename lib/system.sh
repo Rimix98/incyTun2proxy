@@ -367,7 +367,13 @@ EOF
 
 cmd_default() {
   if t2p_running; then
-    ok "tunnel enabled ($(mask_url "$(<"$ACTIVE_FILE")"))"
+    local active=""
+    if [[ -f $ACTIVE_FILE ]]; then active="$(<"$ACTIVE_FILE")"; fi
+    if [[ -n $active ]]; then
+      ok "tunnel enabled ($(mask_url "$active"))"
+    else
+      ok "tunnel enabled"
+    fi
   else
     log "tunnel disabled"
   fi
@@ -390,17 +396,30 @@ main() {
     "")                cmd_default ;;
     on|start|up)       lock; cmd_on "${2:-}" ;;
     off|stop|down)     lock; cmd_stop ;;
-    _off)              lock; cmd_off ;;
+    _off)
+      lock
+      if [[ -n ${INCYTUN2PROXY_WATCHDOG:-} && ( -e $WATCH_STOP_FILE || -e $MANUAL_FILE ) ]]; then
+        return 0
+      fi
+      cmd_off ;;
     toggle)            cmd_toggle ;;
-    restart)           lock; cmd_restart ;;
+    restart)
+      lock
+      if [[ -n ${INCYTUN2PROXY_WATCHDOG:-} && ( -e $WATCH_STOP_FILE || -e $MANUAL_FILE ) ]]; then
+        log "watchdog restart skipped: tunnel is stopped"
+        return 0
+      fi
+      cmd_restart ;;
     repair|fix)        lock; cmd_repair ;;
     set)               lock; cmd_set "${2:-}" ;;
     cloudflare|warp|cf) cmd_cloudflare "${@:2}" ;;
     status|st)         cmd_status "${2:-}" ;;
     log|logs)          cmd_log "${2:-}" ;;
-    install)           cmd_install "${@:2}" ;;
+    install)           lock; cmd_install "${@:2}" ;;
     uninstall)         cmd_uninstall "${2:-}" ;;
-    autostart)         cmd_autostart "${@:2}" ;;
+    autostart)
+      case "${2:-status}" in on|enable) lock ;; esac
+      cmd_autostart "${@:2}" ;;
     daemon)            cmd_daemon ;;
     doctor)            cmd_doctor ;;
     update|upgrade)    lock; cmd_update "${@:2}" ;;

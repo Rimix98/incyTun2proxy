@@ -100,17 +100,33 @@ cmd_on() {
   T2P_BIN="$bin"
   T2P_ARGS=("${extra[@]}")
   : > "$routes_tmp"
+  local route_failed="" applied=()
   for ip in "${initial[@]}"; do
     local net="$ip"
     [[ $net == */* ]] || net="$net/32"
+    if ! apply_route "$net"; then
+      route_failed="$net"
+      break
+    fi
+    applied+=("$net")
     T2P_ARGS+=(--bypass "$net")
-    apply_route "$net" || warn "could not add bypass route $net"
     if ! grep -qxF -- "$net" "$routes_tmp" 2>/dev/null; then
       printf '%s\n' "$net" >> "$routes_tmp"
     fi
     remember_addr "$net"
   done
-  mv -f "$routes_tmp" "$ROUTES_FILE"
+  if [[ -z $route_failed ]] && ! mv -f "$routes_tmp" "$ROUTES_FILE"; then
+    route_failed="$ROUTES_FILE"
+  fi
+  if [[ -n $route_failed ]]; then
+    local r
+    for r in "${applied[@]}"; do ip route del "$r" 2>/dev/null || true; done
+    rm -f "$routes_tmp"
+    trap - INT TERM
+    err "could not configure bypass routes ($route_failed), not starting the tunnel"
+    cmd_off
+    exit 1
+  fi
   log "bypassing the tunnel: ${initial[*]}"
   if (( ${#extra[@]} > 0 )); then
     log "tun2proxy options: ${extra[*]}"
@@ -180,11 +196,11 @@ cmd_on() {
   ( guard_loop ) 9>&- >>"$LOG_FILE" 2>&1 &
   gpid=$!
   disown
-  echo "$gpid" > "$GUARD_PID_FILE"
+  write_pid_file "$GUARD_PID_FILE" "$gpid"
   ( health_loop ) 9>&- >>"$LOG_FILE" 2>&1 &
   hpid=$!
   disown
-  echo "$hpid" > "$HEALTH_PID_FILE"
+  write_pid_file "$HEALTH_PID_FILE" "$hpid"
   refresh_wd_file
 
   trap - INT TERM
@@ -237,17 +253,20 @@ cmd_set() {
   fi
   parse_url "$url" || exit 1
   url="$PROXY_SPEC"
-  conf_put PROXY_URL "$url"
+  conf_put PROXY_URL "$url" || die "failed to save settings to $CONF_FILE"
   ok "saved: $(mask_url "$url")"
   if t2p_running; then
-    local a=""
-    if [[ -t 0 ]]; then
-      read -r -p "The previous proxy is active now. Switch to the new one? [Y/n] " a
+    local a="" apply=0
+    if [[ -t 0 ]] && IFS= read -r -p "The previous proxy is active now. Switch to the new one? [Y/n] " a; then
+      case "${a:-y}" in
+        [Yy]*) apply=1 ;;
+      esac
     fi
-    case "${a:-n}" in
-      [Yy]*|"") cmd_on "$url" ;;
-      *)        log "to apply the new proxy: incyTun2proxy on" ;;
-    esac
+    if (( apply )); then
+      cmd_on "$url"
+    else
+      log "to apply the new proxy: incyTun2proxy on"
+    fi
   fi
 }
 
@@ -335,6 +354,7 @@ cmd_status() {
 
   local pid="" t2pbin="" t2pver=""
   { read -r pid < "$PID_FILE"; } 2>/dev/null
+  if [[ -n $pid ]] && ! t2p_running; then pid=""; fi
   if t2pbin="$(find_t2p 2>/dev/null)"; then
     t2pver="$(t2p_version "$t2pbin")"
   else

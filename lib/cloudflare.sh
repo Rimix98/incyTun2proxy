@@ -35,26 +35,33 @@ _cf() {
 
 # Current WARP operation mode (warp, doh, proxy, ...), empty if unknown.
 cf_operation_mode() {
-  local out mode=""
+  local out mode="" flat
   out="$(_cf -j settings 2>/dev/null)" || out=""
   if [[ -n $out ]]; then
-    mode="$(sed -n 's/.*"operation_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$out" | head -n 1)"
+    flat="${out//$'\n'/ }"
+    flat="${flat//$'\r'/ }"
+    mode="$(sed -n 's/.*"operation_mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$flat" | head -n 1)"
+    if [[ -z $mode ]]; then
+      mode="$(sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$flat" | head -n 1)"
+    fi
   fi
   if [[ -z $mode ]]; then
     out="$(_cf settings 2>/dev/null)" || out=""
-    mode="$(sed -n 's/^[[:space:]]*[Oo]peration mode:[[:space:]]*\([^[:space:]]*\).*/\1/p' <<<"$out" | head -n 1)"
+    mode="$(sed -n -E 's/^[[:space:]]*([Oo]peration [Mm]ode|[Mm]ode):[[:space:]]*([^[:space:]]*).*/\2/p' <<<"$out" | head -n 1)"
   fi
-  printf '%s' "$mode"
+  printf '%s' "${mode,,}"
 }
 
 # Current Cloudflare One Client proxy port (empty if unavailable/unknown).
 cf_proxy_port() {
-  local out port=""
+  local out port="" flat
   out="$(_cf -j settings 2>/dev/null)" || out=""
   if [[ -n $out ]]; then
+    flat="${out//$'\n'/ }"
+    flat="${flat//$'\r'/ }"
     port="$(awk 'match($0, /"(proxy_port|proxyPort)"[[:space:]]*:[[:space:]]*[0-9]+/) {
       s = substr($0, RSTART, RLENGTH); sub(/^.*:[[:space:]]*/, "", s); print s; exit
-    }' <<<"$out")"
+    }' <<<"$flat")"
   fi
   if [[ -z $port ]]; then
     out="$(_cf settings 2>/dev/null)" || out=""
@@ -108,11 +115,25 @@ cf_client_up() {
   proxy_alive
 }
 
+# Saved Cloudflare proxy spec (honors a custom port) or the default.
+cf_preferred_spec() {
+  if parse_url "$(conf_url)" 2>/dev/null && (( CLOUDFLARE )); then
+    printf '%s' "$PROXY_SPEC"
+    return 0
+  fi
+  if [[ -f $ACTIVE_FILE ]] && parse_url "$(<"$ACTIVE_FILE")" 2>/dev/null && (( CLOUDFLARE )); then
+    printf '%s' "$PROXY_SPEC"
+    return 0
+  fi
+  printf 'cloudflare://'
+}
+
 # Ensure Cloudflare One Client runs in SOCKS5 proxy mode on 127.0.0.1:$PORT.
 # The previous mode and connection state are saved once, so off/repair can
 # put the client back the way the user had it.
 cf_prepare_proxy() {
   local port="${PORT:-$CF_DEFAULT_PORT}" prev_mode prev_conn cur_mode switched=0 i
+  local port_before port_changed=0
   cf_available || {
     err "Cloudflare One Client not found (warp-cli)"
     log "install Cloudflare WARP / One Client and log in first"
@@ -128,11 +149,15 @@ cf_prepare_proxy() {
     prev_port="$(cf_proxy_port)"
     mkdir -p "$(dirname "$CF_STATE_FILE")" || return 1
     local tmp="$CF_STATE_FILE.tmp.$$"
-    ( umask 077; printf 'mode=%s\nconnected=%s\nport=%s\nused_port=%s\n' \
-        "$prev_mode" "$prev_conn" "$prev_port" "$port" > "$tmp" ) \
-      && mv -f "$tmp" "$CF_STATE_FILE" || { rm -f "$tmp"; return 1; }
+    if ! ( umask 077; printf 'mode=%s\nconnected=%s\nport=%s\nused_port=%s\n' \
+        "$prev_mode" "$prev_conn" "$prev_port" "$port" > "$tmp" ); then
+      rm -f "$tmp"
+      return 1
+    fi
+    mv -f "$tmp" "$CF_STATE_FILE" || { rm -f "$tmp"; return 1; }
   fi
 
+  port_before="$(cf_proxy_port)"
   cur_mode="$(cf_operation_mode)"
   if [[ $cur_mode != proxy ]]; then
     if ! cf_set_mode proxy; then
@@ -143,6 +168,9 @@ cf_prepare_proxy() {
     log "Cloudflare One Client: switched to proxy mode"
   fi
   cf_set_port "$port" || warn "Cloudflare One Client: could not set proxy port $port"
+  if [[ -n $port_before && $port_before != "$port" ]]; then
+    port_changed=1
+  fi
 
   if (( switched )) || ! cf_connected; then
     if ! _cf connect >/dev/null 2>&1 && ! cf_connected; then
@@ -150,6 +178,13 @@ cf_prepare_proxy() {
       return 1
     fi
     log "Cloudflare One Client: connecting"
+  elif (( port_changed )); then
+    _cf disconnect >/dev/null 2>&1 || true
+    if ! _cf connect >/dev/null 2>&1 && ! cf_connected; then
+      err "Cloudflare One Client: could not reconnect on proxy port $port"
+      return 1
+    fi
+    log "Cloudflare One Client: reconnecting on proxy port $port"
   fi
 
   for ((i = 0; i < 100; i++)); do
@@ -233,7 +268,7 @@ cmd_cloudflare() {
     use|set)
       lock
       parse_url "cloudflare://" || exit 1
-      conf_put PROXY_URL "$PROXY_SPEC"
+      conf_put PROXY_URL "$PROXY_SPEC" || die "failed to save settings to $CONF_FILE"
       ok "saved: $(mask_url "$PROXY_SPEC")"
       if t2p_running; then
         log "the previous proxy is active now; switch with: incyTun2proxy on cloudflare"
@@ -241,7 +276,9 @@ cmd_cloudflare() {
       ;;
     on|start|up)
       lock
-      cmd_on "cloudflare://"
+      local spec
+      spec="$(cf_preferred_spec)"
+      cmd_on "$spec"
       ;;
     off|stop|down)
       lock

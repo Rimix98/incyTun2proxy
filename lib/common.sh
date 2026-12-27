@@ -132,10 +132,14 @@ state_add_line() {
   fi
   mkdir -p "$(dirname "$file")" || return 1
   tmp="$file.tmp.$$"
-  {
+  if ! {
     [[ -f $file ]] && cat "$file"
     printf '%s\n' "$line"
-  } > "$tmp" && mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+  } > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }
 
 # Atomically write a secrets file (mode 0600).
@@ -143,6 +147,53 @@ write_secret_file() {
   local file="$1" value="$2" tmp
   tmp="$file.tmp.$$"
   mkdir -p "$(dirname "$file")" || return 1
-  ( umask 077; printf '%s\n' "$value" > "$tmp" ) && mv -f "$tmp" "$file" \
-    || { rm -f "$tmp"; return 1; }
+  if ! ( umask 077; printf '%s\n' "$value" > "$tmp" ); then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+}
+
+# Process start time (field 22 of /proc/PID/stat); identifies PID reuse.
+proc_starttime() {
+  local pid="${1:-}" stat rest
+  local -a fields=()
+  [[ -n $pid && -r /proc/$pid/stat ]] || return 1
+  IFS= read -r stat < "/proc/$pid/stat" || return 1
+  # The comm field can contain spaces or parentheses; strip through the last ")".
+  rest="${stat##*) }"
+  IFS=' ' read -ra fields <<<"$rest"
+  [[ -n ${fields[19]:-} ]] || return 1
+  printf '%s' "${fields[19]}"
+}
+
+# Is PID (optionally at the recorded start time) still the same live process?
+pid_running() {
+  local pid="${1:-}" start="${2:-}" cur cmd=""
+  [[ -n $pid ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -n $start ]]; then
+    cur="$(proc_starttime "$pid")" || return 1
+    [[ $cur == "$start" ]]
+    return
+  fi
+  # Legacy PID file without a start time: at least require a live cmdline.
+  IFS= read -r -d '' cmd < "/proc/$pid/cmdline" 2>/dev/null || true
+  [[ -n $cmd ]]
+}
+
+# Atomically record PID and its start time so PID reuse is detected.
+write_pid_file() {
+  local file="$1" pid="$2" tmp="$1.tmp.$$" start=""
+  [[ -n $pid ]] || return 1
+  start="$(proc_starttime "$pid" 2>/dev/null || true)"
+  mkdir -p "$(dirname "$file")" || return 1
+  if ! {
+    printf '%s\n' "$pid"
+    if [[ -n $start ]]; then printf '%s\n' "$start"; fi
+  } > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }

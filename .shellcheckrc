@@ -1,0 +1,2 @@
+# Shared globals are assigned in lib/common.sh and used by sourced modules.
+disable=SC2034

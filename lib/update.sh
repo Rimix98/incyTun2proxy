@@ -6,7 +6,8 @@
 # Latest GitHub release. The /releases/latest redirect does not use the API limit.
 latest_t2p_tag() {
   local url
-  url="$(curl -fsSL --max-time 20 -o /dev/null -w '%{url_effective}' \
+  url="$(curl -fsSL --max-time 20 --proto '=https' --proto-redir '=https' \
+    -o /dev/null -w '%{url_effective}' \
     https://github.com/tun2proxy/tun2proxy/releases/latest 2>/dev/null)" || return 1
   url="${url##*/}"
   [[ $url == v[0-9]* ]] || return 1
@@ -45,6 +46,9 @@ parse_github_asset_digest() {
       pos = index(s, needle)
       if (!pos) exit
       s = substr(s, pos + length(needle))
+      # Stay inside the asset object: stop before the next asset name.
+      next_asset = index(s, "\"name\":")
+      if (next_asset) s = substr(s, 1, next_asset - 1)
       if (match(s, /"digest":"sha256:[0-9a-fA-F]+/)) {
         d = substr(s, RSTART, RLENGTH)
         sub(/^.*sha256:/, "", d)
@@ -53,22 +57,35 @@ parse_github_asset_digest() {
     }' <<<"$(printf '%s' "$json" | tr -d '\n\r')"
 }
 
+# Extract the sha256 digest of an asset row from the expanded_assets HTML page.
+parse_html_asset_digest() {
+  local html="$1" asset="$2"
+  awk -v a="$asset" '
+    {
+      if (!seen) {
+        if (index($0, "/" a "\"") || index($0, ">" a "<")) { seen = 1 }
+      } else if ($0 ~ /^[[:space:]]*<a[[:space:]][^>]*href=/) {
+        exit
+      }
+      if (seen && match($0, /sha256:[0-9a-f]+/)) {
+        print substr($0, RSTART + 7, RLENGTH - 7); exit
+      }
+    }' <<<"$html"
+}
+
 # Asset checksum from the release page or the GitHub API (when available).
 asset_sha256() {
   local tag="$1" asset="$2" html json digest
   local -a hdr=(-H 'Accept: application/vnd.github+json')
-  html="$(curl -fsSL --max-time 20 \
+  local copt=(--max-time 20 --proto '=https' --proto-redir '=https')
+  html="$(curl -fsSL "${copt[@]}" \
     "https://github.com/tun2proxy/tun2proxy/releases/expanded_assets/$tag" 2>/dev/null)" || html=""
   if [[ -n $html ]]; then
-    digest="$(awk -v a="$asset" '
-      index($0, a) { seen = 1 }
-      seen && match($0, /sha256:[0-9a-f]+/) {
-        print substr($0, RSTART + 7, RLENGTH - 7); exit
-      }' <<<"$html")"
+    digest="$(parse_html_asset_digest "$html" "$asset")"
     [[ -n $digest ]] && { printf '%s' "$digest"; return 0; }
   fi
   [[ -n ${GITHUB_TOKEN:-} ]] && hdr+=(-H "Authorization: Bearer $GITHUB_TOKEN")
-  json="$(curl -fsSL --max-time 20 "${hdr[@]}" \
+  json="$(curl -fsSL "${copt[@]}" "${hdr[@]}" \
     "https://api.github.com/repos/tun2proxy/tun2proxy/releases/tags/$tag" 2>/dev/null)" || return 0
   [[ -n $json ]] || return 0
   parse_github_asset_digest "$json" "$asset"
@@ -106,7 +123,7 @@ install_t2p_bin() {
 }
 
 cmd_update_rollback() {
-  local cur_bin="$1" cur_ver="$2" ver="" was=0
+  local cur_bin="$1" cur_ver="$2" was=0
   [[ -x $T2P_BACKUP ]] || die "no backup: $T2P_BACKUP"
   local backup_ver=""
   { read -r backup_ver < "$T2P_BACKUP.version"; } 2>/dev/null || backup_ver=""
@@ -216,7 +233,8 @@ EOF
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/incyTun2proxy-update.XXXXXX")" || die "failed to create temporary directory"
 
   log "downloading $asset ($new_ver)"
-  if ! curl -fL --retry 3 --connect-timeout 10 -o "$tmp/$asset" "$url" 2>/dev/null; then
+  if ! curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 \
+      -o "$tmp/$asset" "$url" 2>/dev/null; then
     rm -rf "$tmp"
     die "failed to download $url"
   fi

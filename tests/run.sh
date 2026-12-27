@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Lightweight regression tests without root or real network changes.
+# shellcheck disable=SC2030,SC2031,SC2329
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -213,6 +214,29 @@ conf_put VERBOSITY ""
 assert_eq "$(conf_get VERBOSITY)" ""
 pass "conf_get trims whitespace, CR and inline comments"
 
+# --- cmd_set prompt default yes only in interactive mode ----------------
+if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+  cat > "$TMP/cmd_set_tty.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "$ROOT/incyTun2proxy"
+t2p_running() { return 0; }
+cmd_on() { printf '%s' "\$1" > "$TMP/cmd_set_applied"; }
+cmd_set 10810
+EOF
+  printf '\n' | timeout 10 script -qec "bash '$TMP/cmd_set_tty.sh'" /dev/null >/dev/null
+  assert_eq "$(cat "$TMP/cmd_set_applied")" "socks5://127.0.0.1:10810"
+  rm -f "$TMP/cmd_set_applied"
+fi
+(
+  t2p_running() { return 0; }
+  cmd_on() { : > "$TMP/cmd_set_noninteractive_applied"; }
+  cmd_set 10811 </dev/null >/dev/null 2>&1
+)
+[[ ! -e $TMP/cmd_set_noninteractive_applied ]] || fail "noninteractive cmd_set switched proxy"
+conf_put PROXY_URL "socks5://127.0.0.1:10808"
+pass "cmd_set prompt defaults to yes interactively and not noninteractively"
+
 # --- Cloudflare One Client proxy mode lifecycle ---------------------------
 FAKE_SYSTEMCTL_ACTIVE=0
 printf 'warp\n' > "$CF_STUB_DIR/mode"
@@ -269,9 +293,47 @@ assert_eq "$(cat "$CF_STUB_DIR/port")" "40001"
 cf_release_proxy
 assert_eq "$(cat "$CF_STUB_DIR/port")" "40000"
 assert_eq "$(cat "$CF_STUB_DIR/mode")" "warp"
+# Already connected proxy-mode client reconnects when the tunnel needs another port.
+printf 'proxy\n' > "$CF_STUB_DIR/mode"
+: > "$CF_STUB_DIR/connected"
+rm -f "$CF_STATE_FILE"
+parse_url "cloudflare://40001"
+cf_prepare_proxy >/dev/null 2>&1 || fail "cf_prepare_proxy failed for connected proxy port change"
+assert_eq "$(cat "$CF_STUB_DIR/port")" "40001"
+[[ -f $CF_STUB_DIR/connected ]] || fail "cf_prepare_proxy did not keep WARP connected"
+cf_release_proxy
+assert_eq "$(cat "$CF_STUB_DIR/port")" "40000"
+assert_eq "$(cat "$CF_STUB_DIR/mode")" "proxy"
+[[ -f $CF_STUB_DIR/connected ]] || fail "cf_release_proxy disconnected previously connected proxy mode"
 rm -f "$CF_STUB_DIR/port"
 parse_url 10808
 pass "Cloudflare One Client proxy mode prepare and restore"
+
+# --- Cloudflare mode parsing and custom port preference ------------------
+(
+  _cf() { case " $* " in *" -j "*) printf '{\n  "settings": {\n    "mode": "Proxy"\n  }\n}\n' ;; *) return 1 ;; esac; }
+  assert_eq "$(cf_operation_mode)" "proxy"
+)
+(
+  _cf() { case " $* " in *" -j "*) return 1 ;; *) printf 'Mode: Warp\n' ;; esac; }
+  assert_eq "$(cf_operation_mode)" "warp"
+)
+rm -f "$ACTIVE_FILE"
+conf_put PROXY_URL "cloudflare://40001"
+assert_eq "$(cf_preferred_spec)" "cloudflare://40001"
+printf 'socks5://127.0.0.1:10808\n' > "$ACTIVE_FILE"
+assert_eq "$(cf_preferred_spec)" "cloudflare://40001"
+printf 'cloudflare://40002\n' > "$ACTIVE_FILE"
+assert_eq "$(cf_preferred_spec)" "cloudflare://40001"
+(
+  lock() { :; }
+  cmd_on() { printf '%s' "$1" > "$TMP/cf-on-spec"; }
+  cmd_cloudflare on
+)
+assert_eq "$(cat "$TMP/cf-on-spec")" "cloudflare://40001"
+rm -f "$ACTIVE_FILE"
+conf_put PROXY_URL "socks5://127.0.0.1:10808"
+pass "Cloudflare mode parsing and custom port preference"
 
 # --- Cloudflare UDP endpoints are learned as bypass routes ----------------
 FAKE_SS_LISTEN_PROC='LISTEN 0 128 127.0.0.1:40000 0.0.0.0:* users:(("warp-svc",pid=111,fd=4))'
@@ -380,12 +442,22 @@ json_pretty='{
   ]
 }'
 assert_eq "$(parse_github_asset_digest "$json_pretty" "tun2proxy-x86_64-unknown-linux-musl.zip")" "2222aaaa"
-cmd_update --help 2>&1 | grep -q -- '--allow-unverified' || fail "update help lacks --allow-unverified"
+# A missing digest must not borrow the next asset's digest.
+json_null='{"assets":[{"name":"target.zip","digest":null},{"name":"next.zip","digest":"sha256:ABCD"}]}'
+assert_eq "$(parse_github_asset_digest "$json_null" "target.zip")" ""
+# HTML rows only match the exact asset name, not a longer prefixed name.
+html_rows=$'<a href="/x/target.zip.sha256"><span>target.zip.sha256</span></a>\n<span>sha256:aaaa</span>\n<a href="/x/target.zip"><span>target.zip</span></a>\n<span>sha256:bbbb</span>'
+assert_eq "$(parse_html_asset_digest "$html_rows" "target.zip")" "bbbb"
+html_no_digest=$'<a href="/x/target.zip"><span>target.zip</span></a>\n<a href="/x/next.zip"><span>next.zip</span></a>\n<span>sha256:cccc</span>'
+assert_eq "$(parse_html_asset_digest "$html_no_digest" "target.zip")" ""
+update_help="$(cmd_update --help 2>&1)"
+[[ $update_help == *--allow-unverified* ]] || fail "update help lacks --allow-unverified"
 pass "update checksum parsing and flags"
 
 # --- usage exposes repair command ----------------------------------------
-usage 2>&1 | grep -q 'incyTun2proxy repair' || fail "usage has no repair command"
-usage 2>&1 | grep -q 'cloudflare' || fail "usage has no Cloudflare One Client command"
+usage_out="$(usage 2>&1)"
+[[ $usage_out == *'incyTun2proxy repair'* ]] || fail "usage has no repair command"
+[[ $usage_out == *cloudflare* ]] || fail "usage has no Cloudflare One Client command"
 pass "usage lists repair and cloudflare commands"
 
 # --- cleanup keeps known addresses but clears active routes ---------------
@@ -427,6 +499,26 @@ write_secret_file "$TMP/secret" "s3cret"
 assert_eq "$(stat -c %a "$TMP/secret")" "600"
 assert_eq "$(<"$TMP/secret")" "s3cret"
 pass "state_add_line and write_secret_file are atomic and deduplicated"
+
+# --- PID files include start time to reject recycled PIDs -----------------
+sleep 30 &
+pid_test_proc=$!
+write_pid_file "$TMP/pidfile" "$pid_test_proc"
+assert_eq "$(wc -l < "$TMP/pidfile")" "2"
+assert_eq "$(proc_starttime "$pid_test_proc")" "$(sed -n '2p' "$TMP/pidfile")"
+pid_running "$pid_test_proc" "$(sed -n '2p' "$TMP/pidfile")" || fail "pid_running rejected matching start time"
+if pid_running "$pid_test_proc" "1"; then fail "pid_running accepted a mismatched start time"; fi
+printf '%s\n1\n' "$pid_test_proc" > "$TMP/pidfile-stale"
+assert_eq "$(pid_running "$pid_test_proc" 1 && echo yes || echo no)" "no"
+printf '%s\n' "$$" > "$TMP/pidfile-legacy"
+pid_running "$$" "" || fail "legacy one-line PID file stopped working"
+write_pid_file "$PID_FILE" "$pid_test_proc"
+printf '%s\n1\n' "$pid_test_proc" > "$PID_FILE"
+if t2p_running; then fail "t2p_running accepted a recycled PID"; fi
+rm -f "$PID_FILE" "$TMP/pidfile" "$TMP/pidfile-stale" "$TMP/pidfile-legacy"
+kill "$pid_test_proc" 2>/dev/null || true
+wait "$pid_test_proc" 2>/dev/null || true
+pass "PID start time validation rejects recycled PIDs"
 
 # --- log rotation keeps existing fds valid -------------------------------
 LOG_FILE="$TMP/rotate.log"
@@ -499,7 +591,46 @@ new_pid="$(<"$GUARD_PID_FILE")"
 kill "$new_pid" 2>/dev/null || true
 : > "$WATCH_STOP_FILE"
 rm -f "$GUARD_PID_FILE" "$HEALTH_PID_FILE" "$WD_FILE"
+# A recycled watcher PID (mismatched start time) is treated as dead.
+sleep 30 &
+stale_pid_proc=$!
+write_pid_file "$GUARD_PID_FILE" "$stale_pid_proc"
+assert_eq "$(watcher_pid "$GUARD_PID_FILE")" "$stale_pid_proc"
+printf '%s\n1\n' "$stale_pid_proc" > "$GUARD_PID_FILE"
+assert_eq "$(watcher_pid "$GUARD_PID_FILE")" ""
+kill "$stale_pid_proc" 2>/dev/null || true
+wait "$stale_pid_proc" 2>/dev/null || true
+rm -f "$GUARD_PID_FILE"
+# stop_watchers only kills live watchers matching their recorded start time.
+sleep 30 &
+watcher_live=$!
+write_pid_file "$GUARD_PID_FILE" "$watcher_live"
+stop_watchers
+sleep 0.1
+if kill -0 "$watcher_live" 2>/dev/null; then
+  kill "$watcher_live" 2>/dev/null || true
+  fail "stop_watchers did not kill the live watcher"
+fi
+wait "$watcher_live" 2>/dev/null || true
+rm -f "$WATCH_STOP_FILE" "$GUARD_PID_FILE" "$HEALTH_PID_FILE" "$WD_FILE"
 pass "watchdog liveness and restart helpers"
+
+# --- watchdog actions re-check stop markers after locking ----------------
+(
+  calls=0
+  cmd_restart() { calls=$((calls + 1)); }
+  cmd_off() { calls=$((calls + 1)); }
+  : > "$WATCH_STOP_FILE"
+  INCYTUN2PROXY_WATCHDOG=1 main restart
+  INCYTUN2PROXY_WATCHDOG=1 main _off
+  [[ $calls == 0 ]] || fail "watchdog action ignored stop marker"
+  rm -f "$WATCH_STOP_FILE"
+  INCYTUN2PROXY_WATCHDOG=1 main restart
+  [[ $calls == 1 ]] || fail "watchdog restart did not run without marker"
+  INCYTUN2PROXY_WATCHDOG=1 main _off
+  [[ $calls == 2 ]] || fail "watchdog _off did not run without marker"
+)
+pass "watchdog actions honor stop markers after locking"
 
 # --- recover() defers to a stop/manual-off marker -------------------------
 rm -f "$RESTARTS_FILE" "$WEDGE_FILE"
@@ -558,16 +689,34 @@ start_zapret 2>/dev/null
 unset -f systemctl
 pass "zapret unit state is preserved until restart succeeds"
 
+# --- cmd_on aborts when a bypass route cannot be installed --------------
+rm -f "$PID_FILE" "$ACTIVE_FILE" "$ROUTES_FILE" "$WATCH_STOP_FILE"
+if (
+  apply_route() { return 1; }
+  getent() { printf '%s\n' "1.2.3.4"; }
+  find_t2p() { printf '%s\n' "/bin/true"; }
+  proxy_alive() { return 0; }
+  stop_zapret() { return 0; }
+  cmd_on "socks5://1.2.3.4:1080"
+) >/dev/null 2>"$TMP/route-fail.err"; then
+  fail "cmd_on started the tunnel despite a bypass route failure"
+fi
+grep -q 'could not configure bypass routes' "$TMP/route-fail.err" \
+  || fail "cmd_on did not report the bypass route failure"
+[[ ! -e $PID_FILE && ! -e $ACTIVE_FILE ]] || fail "cmd_on left tunnel state after route failure"
+rm -f "$WATCH_STOP_FILE" "$ROUTES_FILE"
+pass "cmd_on aborts on bypass route failure"
+
 # --- status --json and log --clear ---------------------------------------
 LOG_FILE="$TMP/status.log"
 printf '10.20.30.40/32\n' > "$ROUTES_FILE"
 printf 'socks5://127.0.0.1:10808\n' > "$ACTIVE_FILE"
 sleep 30 &
 FAKE_PID=$!
-echo "$FAKE_PID" > "$PID_FILE"
-echo "$FAKE_PID" > "$GUARD_PID_FILE"
-echo "999999" > "$HEALTH_PID_FILE"
-echo "$(date +%s)" > "$RESTARTS_FILE"
+write_pid_file "$PID_FILE" "$FAKE_PID"
+write_pid_file "$GUARD_PID_FILE" "$FAKE_PID"
+printf '999999\n' > "$HEALTH_PID_FILE"
+date +%s > "$RESTARTS_FILE"
 printf 'Too many sessions that over 4096\n' > "$LOG_FILE"
 printf 'old\n' > "$LOG_FILE.1"
 FAKE_SS_CONNS="ESTAB 0 0 127.0.0.1:43000 203.0.113.5:443 users:((\"incy\",pid=$FAKE_PID,fd=5))"

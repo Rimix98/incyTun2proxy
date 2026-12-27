@@ -1,4 +1,4 @@
-.PHONY: check test install
+.PHONY: check test shellcheck install
 
 check:
 	bash -n incyTun2proxy
@@ -7,6 +7,9 @@ check:
 
 test: check
 	bash tests/run.sh
+
+shellcheck:
+	shellcheck -x incyTun2proxy lib/*.sh tests/run.sh
 
 install:
 	sudo ./incyTun2proxy install

@@ -14,16 +14,17 @@ rotate_log() {
 start_t2p() {
   ulimit -n "$NOFILE" 2>/dev/null || true
   nohup "$T2P_BIN" --setup --proxy "$PROXY_URL" "${T2P_ARGS[@]}" >>"$LOG_FILE" 2>&1 9>&- &
-  echo $! > "$PID_FILE"
+  local pid=$!
+  write_pid_file "$PID_FILE" "$pid"
   disown
 }
 
 # Stop tun2proxy: first politely (SIGINT, like Ctrl+C), then harder. Background
 # processes often ignore SIGINT, so it only gets 1.5 s.
 stop_t2p() {
-  local pid="" sig i waits
-  { read -r pid < "$PID_FILE"; } 2>/dev/null
-  if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; then
+  local pid="" start="" sig i waits
+  { IFS= read -r pid; IFS= read -r start; } < "$PID_FILE" 2>/dev/null || true
+  if ! pid_running "$pid" "$start"; then
     return 0
   fi
   log "stopping tun2proxy (pid $pid)"
@@ -80,14 +81,17 @@ cleanup_net() {
 # Stop both watchers and leave a marker so they don't restart themselves.
 stop_watchers() {
   : > "$WATCH_STOP_FILE"
-  local p f
-  for f in "$WD_FILE" "$GUARD_PID_FILE" "$HEALTH_PID_FILE"; do
+  local p s f
+  for f in "$GUARD_PID_FILE" "$HEALTH_PID_FILE"; do
     [[ -f $f ]] || continue
-    while read -r p; do
-      [[ -n $p ]] && kill "$p" 2>/dev/null || true
+    while IFS= read -r p; do
+      [[ -n $p ]] || continue
+      s=""
+      IFS= read -r s || true
+      pid_running "$p" "$s" && kill "$p" 2>/dev/null || true
     done < "$f"
-    rm -f "$f"
   done
+  rm -f "$WD_FILE" "$GUARD_PID_FILE" "$HEALTH_PID_FILE"
 }
 
 # Full shutdown (internal operation; does not mark the tunnel as manually off).
@@ -129,21 +133,25 @@ cmd_repair() {
 
 # PID of a live watcher from a file (empty if missing or dead).
 watcher_pid() {
-  local f="$1" pid=""
+  local f="$1" pid="" start=""
   [[ -f $f ]] || return 0
-  { read -r pid < "$f"; } 2>/dev/null || return 0
-  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null && printf '%s' "$pid"
+  { IFS= read -r pid || return 0; IFS= read -r start || true; } 2>/dev/null < "$f"
+  if pid_running "$pid" "$start"; then printf '%s' "$pid"; fi
   return 0
 }
 
 refresh_wd_file() {
   local g="" h="" tmp="$WD_FILE.tmp.$$"
-  if [[ -f $GUARD_PID_FILE ]]; then g="$(<"$GUARD_PID_FILE")"; fi
-  if [[ -f $HEALTH_PID_FILE ]]; then h="$(<"$HEALTH_PID_FILE")"; fi
-  {
+  if [[ -f $GUARD_PID_FILE ]]; then IFS= read -r g < "$GUARD_PID_FILE" || true; fi
+  if [[ -f $HEALTH_PID_FILE ]]; then IFS= read -r h < "$HEALTH_PID_FILE" || true; fi
+  if ! {
     if [[ -n $g ]]; then printf '%s\n' "$g"; fi
     if [[ -n $h ]]; then printf '%s\n' "$h"; fi
-  } > "$tmp" && mv -f "$tmp" "$WD_FILE"
+  } > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$WD_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 # Restart a crashed watcher (unless the tunnel is being stopped).
@@ -153,7 +161,7 @@ ensure_health_watcher() {
   local pid
   ( health_loop ) 9>&- >>"$LOG_FILE" 2>&1 &
   pid=$!
-  echo "$pid" > "$HEALTH_PID_FILE"
+  write_pid_file "$HEALTH_PID_FILE" "$pid"
   refresh_wd_file
   log "health watcher crashed, restarted (pid $pid)"
 }
@@ -164,7 +172,7 @@ ensure_guard_watcher() {
   local pid
   ( guard_loop ) 9>&- >>"$LOG_FILE" 2>&1 &
   pid=$!
-  echo "$pid" > "$GUARD_PID_FILE"
+  write_pid_file "$GUARD_PID_FILE" "$pid"
   refresh_wd_file
   log "fast watcher crashed, restarted (pid $pid)"
 }
@@ -184,10 +192,10 @@ recover() {
   # A manual stop or a shutdown of the watchdogs must win over a recovery.
   [[ -e $WATCH_STOP_FILE || -e $MANUAL_FILE ]] && return 0
   if restart_allowed; then
-    "$SELF" restart
+    INCYTUN2PROXY_WATCHDOG=1 "$SELF" restart
   else
     warn "more than $MAX_RESTARTS restarts in $RESTART_WINDOW s, turning the tunnel off"
-    "$SELF" _off
+    INCYTUN2PROXY_WATCHDOG=1 "$SELF" _off
   fi
 }
 
@@ -195,16 +203,18 @@ recover() {
 # proxy port, routes. Heavy checks (port, routes) run every 5 seconds,
 # file reads are done by bash itself, without cat or grep.
 guard_loop() {
-  local tick=0 port_gone=0 pid
+  local tick=0 port_gone=0 pid pstart
   load_known
   while true; do
+    [[ -e $WATCH_STOP_FILE ]] && return 0
     # Check for new proxy addresses more often than once a second: during a loop
     # the tun2proxy session counter grows very fast.
     sleep 0.25
+    [[ -e $WATCH_STOP_FILE ]] && return 0
     tick=$((tick + 1))
-    pid=""
-    { read -r pid < "$PID_FILE"; } 2>/dev/null
-    if [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; then
+    pid="" pstart=""
+    { IFS= read -r pid; IFS= read -r pstart; } < "$PID_FILE" 2>/dev/null || true
+    if ! pid_running "$pid" "$pstart"; then
       warn "tun2proxy exited on its own"
       recover
       return
@@ -227,7 +237,7 @@ guard_loop() {
         fi
         if (( port_gone >= PORT_GONE_LIMIT )); then
           warn "proxy has not been listening on port $PORT for $PORT_GONE_LIMIT s, turning the tunnel off"
-          "$SELF" _off
+          INCYTUN2PROXY_WATCHDOG=1 "$SELF" _off
           return
         fi
       fi
@@ -243,7 +253,10 @@ guard_loop() {
 health_loop() {
   local p_fail=0 t_fail=0 pa ta p_ok t_ok
   while true; do
+    [[ -e $WATCH_STOP_FILE ]] && return 0
     sleep "$HEALTH_INTERVAL"
+    [[ -e $WATCH_STOP_FILE ]] && return 0
+    rotate_log
     ensure_guard_watcher
     proxy_alive & pa=$!
     tunnel_ok & ta=$!
@@ -264,7 +277,7 @@ health_loop() {
     fi
     if (( p_fail >= PROXY_FAIL_LIMIT )); then
       warn "proxy passed no traffic for $p_fail checks in a row, turning the tunnel off"
-      "$SELF" _off
+      INCYTUN2PROXY_WATCHDOG=1 "$SELF" _off
       return
     fi
     if (( t_fail >= TUNNEL_FAIL_LIMIT && p_fail == 0 )); then

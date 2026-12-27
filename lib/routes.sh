@@ -35,7 +35,7 @@ remember_addr() {
   local net="$1"
   [[ -n $net ]] || return 0
   [[ -n ${KNOWN[$net]+x} ]] && return 0
-  KNOWN[$net]=1
+  KNOWN["$net"]=1
   state_add_line "$KNOWN_FILE" "$net"
 }
 
@@ -70,7 +70,7 @@ load_known() {
   for f in "$KNOWN_FILE" "$ROUTES_FILE"; do
     [[ -f $f ]] || continue
     while read -r n; do
-      [[ -n $n ]] && KNOWN[$n]=1
+      [[ -n $n ]] && KNOWN["$n"]=1
     done < "$f"
   done
   return 0
