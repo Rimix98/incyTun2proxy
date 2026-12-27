@@ -40,9 +40,11 @@ remember_addr() {
 }
 
 add_bypass() {
-  apply_route "$1"
+  local rc=0
+  apply_route "$1" || { rc=$?; warn "could not add bypass route $1"; }
   state_add_line "$ROUTES_FILE" "$1"
   remember_addr "$1"
+  return "$rc"
 }
 
 # Kill only proxy-process sockets that leaked into the tunnel to this address.
@@ -54,7 +56,7 @@ kill_proxy_loops() {
     [[ -n $sport && -n $dport ]] || continue
     ss -t -K src "$TUN_IP" dst "$ip" sport = ":$sport" dport = ":$dport" &>/dev/null || true
     ss -u -K src "$TUN_IP" dst "$ip" sport = ":$sport" dport = ":$dport" &>/dev/null || true
-  done < <(ss -tnpH 2>/dev/null | awk -v n="$name" -v tip="$TUN_IP" -v dst="$ip" '
+  done < <({ ss -tnpH 2>/dev/null; ss -unpH 2>/dev/null; } | awk -v n="$name" -v tip="$TUN_IP" -v dst="$ip" '
     index($0, "(\"" n "\",") {
       split($4, l, ":"); split($5, p, ":");
       if (l[1] == tip && p[1] == dst) print l[length(l)], p[length(p)]
@@ -117,10 +119,10 @@ learn_bypass() {
   while read -r ip _; do
     [[ -n $ip ]] || continue
     [[ -n ${KNOWN[$ip/32]+x} ]] && continue
-    add_bypass "$ip/32"
+    add_bypass "$ip/32" || true
     log "new proxy server address: $ip, added as a tunnel bypass"
     # The old connection went into the tunnel and got stuck: kill it so the proxy reconnects.
     kill_proxy_loops "$ip"
-  done < <(ss -tnpH 2>/dev/null | filter_peers "$PROXY_NAME")
+  done < <(proxy_all_peers)
   return 0
 }

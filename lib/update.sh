@@ -33,16 +33,45 @@ t2p_target() {
   printf '%s-unknown-linux-%s' "$arch" "$libc"
 }
 
-# Asset checksum from the release page (if GitHub provides it).
+# Extract the sha256 digest of an asset from a GitHub release JSON document.
+# Works with pretty-printed and compact JSON.
+parse_github_asset_digest() {
+  local json="$1" asset="$2"
+  awk -v asset="$asset" '
+    {
+      s = $0
+      gsub(/[[:space:]]/, "", s)
+      needle = "\"name\":\"" asset "\""
+      pos = index(s, needle)
+      if (!pos) exit
+      s = substr(s, pos + length(needle))
+      if (match(s, /"digest":"sha256:[0-9a-fA-F]+/)) {
+        d = substr(s, RSTART, RLENGTH)
+        sub(/^.*sha256:/, "", d)
+        print tolower(d)
+      }
+    }' <<<"$(printf '%s' "$json" | tr -d '\n\r')"
+}
+
+# Asset checksum from the release page or the GitHub API (when available).
 asset_sha256() {
-  local tag="$1" asset="$2" html
+  local tag="$1" asset="$2" html json digest
+  local -a hdr=(-H 'Accept: application/vnd.github+json')
   html="$(curl -fsSL --max-time 20 \
-    "https://github.com/tun2proxy/tun2proxy/releases/expanded_assets/$tag" 2>/dev/null)" || return 0
-  awk -v a="$asset" '
-    index($0, a) { seen = 1 }
-    seen && match($0, /sha256:[0-9a-f]+/) {
-      print substr($0, RSTART + 7, RLENGTH - 7); exit
-    }' <<<"$html"
+    "https://github.com/tun2proxy/tun2proxy/releases/expanded_assets/$tag" 2>/dev/null)" || html=""
+  if [[ -n $html ]]; then
+    digest="$(awk -v a="$asset" '
+      index($0, a) { seen = 1 }
+      seen && match($0, /sha256:[0-9a-f]+/) {
+        print substr($0, RSTART + 7, RLENGTH - 7); exit
+      }' <<<"$html")"
+    [[ -n $digest ]] && { printf '%s' "$digest"; return 0; }
+  fi
+  [[ -n ${GITHUB_TOKEN:-} ]] && hdr+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+  json="$(curl -fsSL --max-time 20 "${hdr[@]}" \
+    "https://api.github.com/repos/tun2proxy/tun2proxy/releases/tags/$tag" 2>/dev/null)" || return 0
+  [[ -n $json ]] || return 0
+  parse_github_asset_digest "$json" "$asset"
 }
 
 extract_zip() {
@@ -79,15 +108,16 @@ install_t2p_bin() {
 cmd_update_rollback() {
   local cur_bin="$1" cur_ver="$2" ver="" was=0
   [[ -x $T2P_BACKUP ]] || die "no backup: $T2P_BACKUP"
-  { read -r ver < "$T2P_BACKUP.version"; } 2>/dev/null || ver=""
+  local backup_ver=""
+  { read -r backup_ver < "$T2P_BACKUP.version"; } 2>/dev/null || backup_ver=""
   t2p_running && was=1
   if ! install_t2p_bin "$T2P_BACKUP"; then
     die "failed to restore $T2P_TARGET from backup"
   fi
   conf_put T2P_BIN "$T2P_TARGET"
-  conf_put T2P_VERSION "${ver:-unknown}"
+  conf_put T2P_VERSION "${backup_ver:-unknown}"
   conf_put T2P_UPDATED "$(date +%s)"
-  ok "tun2proxy rolled back: $cur_ver -> ${ver:-previous version} ($T2P_TARGET)"
+  ok "tun2proxy rolled back: $cur_ver -> ${backup_ver:-previous version} ($T2P_TARGET)"
   if (( was )); then
     cmd_restart
     if t2p_running; then
@@ -103,12 +133,13 @@ cmd_update_rollback() {
 # Launch options are re-detected from `--help`, so CLI changes between versions
 # are handled automatically.
 cmd_update() {
-  local check=0 force=0 rollback=0 tag=""
+  local check=0 force=0 rollback=0 allow_unverified=0 tag=""
   while (( $# )); do
     case "$1" in
       --check)      check=1 ;;
       --force)      force=1 ;;
       --rollback)   rollback=1 ;;
+      --allow-unverified) allow_unverified=1 ;;
       --version=*)  tag="${1#*=}" ;;
       --version)    shift; (( $# )) || die "--version: version required"; tag="$1" ;;
       --libc=*)     T2P_LIBC="${1#*=}" ;;
@@ -117,11 +148,12 @@ cmd_update() {
         cat >&2 <<EOF
 incyTun2proxy update [--check] [--rollback] [--force] [--version vX.Y.Z] [--libc gnu|musl]
 
-  --check            only check whether a new version exists
-  --version vX.Y.Z   install a specific version (default: latest)
-  --libc gnu|musl    which build to download (default: musl)
-  --force            reinstall even if the version is already latest
-  --rollback         restore the previous version from backup
+  --check             only check whether a new version exists
+  --version vX.Y.Z    install a specific version (default: latest)
+  --libc gnu|musl     which build to download (default: musl)
+  --force             reinstall even if the version is already latest
+  --rollback          restore the previous version from backup
+  --allow-unverified  install even if the release checksum cannot be verified
 EOF
         return 0 ;;
       *) die "unknown update argument: $1" ;;
@@ -199,11 +231,17 @@ EOF
         die "checksum mismatch (expected $want, got $got)"
       fi
       ok "checksum matched"
-    else
+    elif (( allow_unverified )); then
       warn "sha256sum not found, checksum not verified"
+    else
+      rm -rf "$tmp"
+      die "sha256sum not found: cannot verify checksum (use --allow-unverified to skip)"
     fi
-  else
+  elif (( allow_unverified )); then
     warn "checksum for $asset not found, skipping verification"
+  else
+    rm -rf "$tmp"
+    die "checksum for $asset not found; refusing to install unverified binary (use --allow-unverified to skip)"
   fi
 
   mkdir -p "$tmp/x"
@@ -291,7 +329,9 @@ EOF
     if ! t2p_running; then
       if proxy_alive; then
         warn "new version did not start the tunnel, rolling back to $cur_ver"
-        install_t2p_bin "$T2P_BACKUP"
+        if ! install_t2p_bin "$T2P_BACKUP"; then
+          die "update failed and restoring the backup from $T2P_BACKUP also failed"
+        fi
         conf_put T2P_BIN "$T2P_TARGET"
         conf_put T2P_VERSION "$cur_ver"
         stop_zapret

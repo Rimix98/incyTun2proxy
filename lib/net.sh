@@ -35,6 +35,10 @@ trace_ip() {
 # Both IPs are fetched in parallel; if the direct one fails, the proxy response
 # decides, and if neither is available, fall back to proxy_works.
 vpn_up() {
+  if (( CLOUDFLARE )); then
+    cf_client_up
+    return
+  fi
   if (( LOCAL )); then
     proxy_listening || return 1
   fi
@@ -54,8 +58,9 @@ vpn_up() {
 
 # With the tunnel on, direct traffic goes through it: this checks the tunnel itself.
 tunnel_ok() {
-  curl -s -m 4 --connect-timeout 2 -o /dev/null "$TEST_URL" 2>/dev/null \
-    || curl -s -m 4 --connect-timeout 2 -o /dev/null "$TEST_URL" 2>/dev/null
+  curl -s -m 4 --connect-timeout 2 -o /dev/null "$TEST_URL" 2>/dev/null && return 0
+  sleep 0.2
+  curl -s -m 4 --connect-timeout 2 -o /dev/null "$TEST_URL" 2>/dev/null
 }
 
 # Wait for internet to come up by polling often instead of sleeping a fixed time.
@@ -98,24 +103,38 @@ filter_peers() {
     split($5, p, ":"); split($4, l, ":")
     ip = p[1]
     if (ip !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) next
-    if (ip ~ /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/) next
+    if (ip ~ /^(0\.|10\.|127\.|169\.254\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|172\.(1[6-9]|2[0-9]|3[01])\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)/) next
     if (!seen[ip " " l[1]]++) print ip, l[1]
   }'
 }
 
 proxy_peers() {
-  local name
-  name="$(proxy_proc)"
+  local name="${PROXY_NAME:-$(proxy_proc)}"
   [[ -n $name ]] || return 0
   ss -tnpH 2>/dev/null | filter_peers "$name"
 }
 
-# Proxy process sockets bound to the tun interface address: a tunnel leak.
-leak_sockets() {
-  local name
-  name="$(proxy_proc)"
+# Public IPv4 peers of a local proxy over UDP (Cloudflare One Client tunnels
+# its upstream traffic over UDP, so these endpoints must be bypassed too).
+proxy_udp_peers() {
+  local name="${PROXY_NAME:-$(proxy_proc)}"
   [[ -n $name ]] || return 0
-  ss -tnpH src "$TUN_IP" 2>/dev/null | grep -F "(\"$name\"," | awk '{print $4, $5}' | sort -u
+  ss -unpH 2>/dev/null | filter_peers "$name"
+}
+
+proxy_all_peers() {
+  proxy_peers
+  (( CLOUDFLARE )) && proxy_udp_peers
+  return 0
+}
+
+# Proxy process sockets bound to the tun interface address: a tunnel leak.
+# Both TCP and UDP are checked (WARP carries upstream traffic over UDP).
+leak_sockets() {
+  local name="${PROXY_NAME:-$(proxy_proc)}"
+  [[ -n $name ]] || return 0
+  { ss -tnpH src "$TUN_IP" 2>/dev/null; ss -unpH src "$TUN_IP" 2>/dev/null; } \
+    | grep -F "(\"$name\"," | awk '{print $4, $5}' | sort -u
 }
 
 # Sockets that existed before the tunnel started are left over from previous

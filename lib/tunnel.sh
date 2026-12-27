@@ -50,6 +50,20 @@ show_log_tail() {
   tail -n 15 "$LOG_FILE" >&2
 }
 
+cleanup_resolv_conf() {
+  local m real mi="${INCYTUN2PROXY_MOUNTINFO:-/proc/self/mountinfo}"
+  [[ -r $mi ]] || return 0
+  real="$(readlink -f /etc/resolv.conf 2>/dev/null || true)"
+  for m in /etc/resolv.conf "$real"; do
+    [[ -n $m ]] || continue
+    if awk -v m="$m" '$5 == m { found = 1 } END { exit !found }' "$mi" 2>/dev/null; then
+      umount "$m" 2>/dev/null || umount /etc/resolv.conf 2>/dev/null || true
+      return 0
+    fi
+  done
+  return 0
+}
+
 cleanup_net() {
   ip link del "$TUN_NAME" 2>/dev/null
   if [[ -f $ROUTES_FILE ]]; then
@@ -59,11 +73,7 @@ cleanup_net() {
     done < "$ROUTES_FILE"
     rm -f "$ROUTES_FILE"
   fi
-  local real
-  real="$(readlink -f /etc/resolv.conf)"
-  if grep -qF " $real " /proc/self/mountinfo; then
-    umount "$real" 2>/dev/null || umount /etc/resolv.conf 2>/dev/null || true
-  fi
+  cleanup_resolv_conf
   return 0
 }
 
@@ -89,6 +99,7 @@ cmd_off() {
 
   cleanup_net
   if [[ $KEEP_ZAPRET != 1 ]]; then
+    cf_release_proxy
     start_zapret
   fi
   ok "disabled"
@@ -170,6 +181,8 @@ restart_allowed() {
 }
 
 recover() {
+  # A manual stop or a shutdown of the watchdogs must win over a recovery.
+  [[ -e $WATCH_STOP_FILE || -e $MANUAL_FILE ]] && return 0
   if restart_allowed; then
     "$SELF" restart
   else
@@ -228,14 +241,27 @@ guard_loop() {
 # Slow watcher (every HEALTH_INTERVAL seconds): end-to-end traffic checks.
 # Proxy and tunnel checks run simultaneously.
 health_loop() {
-  local p_fail=0 t_fail=0 pa ta
+  local p_fail=0 t_fail=0 pa ta p_ok t_ok
   while true; do
     sleep "$HEALTH_INTERVAL"
     ensure_guard_watcher
     proxy_alive & pa=$!
     tunnel_ok & ta=$!
-    if wait "$pa"; then p_fail=0; else p_fail=$((p_fail + 1)); fi
-    if wait "$ta"; then t_fail=0; else t_fail=$((t_fail + 1)); fi
+    p_ok=0 t_ok=0
+    wait "$pa" && p_ok=1
+    wait "$ta" && t_ok=1
+    if (( p_ok )); then
+      p_fail=0
+    else
+      p_fail=$((p_fail + 1))
+      # Tunnel failures during a proxy outage are not a wedged tunnel.
+      t_fail=0
+    fi
+    if (( t_ok )); then
+      t_fail=0
+    else
+      t_fail=$((t_fail + 1))
+    fi
     if (( p_fail >= PROXY_FAIL_LIMIT )); then
       warn "proxy passed no traffic for $p_fail checks in a row, turning the tunnel off"
       "$SELF" _off

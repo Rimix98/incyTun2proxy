@@ -4,14 +4,14 @@
 # ---------- commands ----------
 
 cmd_on() {
-  local url="${1:-}" active="" from_default=0 t0="${EPOCHREALTIME:-}"
+  local url="${1:-}" active="" from_default=0 t0="${EPOCHREALTIME:-}" i
   PROXY_NAME=""
   if [[ -z $url ]]; then
     url="$(conf_url)"
     [[ -z "$(conf_get PROXY_URL)" ]] && from_default=1
   fi
   parse_url "$url" || exit 1
-  url="$PROXY_URL"
+  url="$PROXY_SPEC"
   rm -f "$MANUAL_FILE"
 
   [[ -f $ACTIVE_FILE ]] && active="$(<"$ACTIVE_FILE")"
@@ -32,6 +32,13 @@ cmd_on() {
     exit 1
   }
 
+  if (( CLOUDFLARE )); then
+    if ! cf_prepare_proxy; then
+      cf_release_proxy
+      exit 1
+    fi
+  fi
+
   if ! proxy_alive; then
     err "proxy $(mask_url "$PROXY_URL") does not respond or pass traffic"
     log "not enabling TUN, otherwise internet will be lost"
@@ -39,11 +46,15 @@ cmd_on() {
       log "proxy is not set, used default $DEFAULT_URL"
     fi
     log "is the VPN client running? Another proxy: incyTun2proxy on 10808 | host:port | http://host:port"
+    (( CLOUDFLARE )) && cf_release_proxy
     exit 1
   fi
 
   detect_gw
-  [[ -n $DEV ]] || die "no default route found"
+  if [[ -z $DEV ]]; then
+    (( CLOUDFLARE )) && cf_release_proxy
+    die "no default route found"
+  fi
 
   # Addresses that must not go through the tunnel. To already known local
   # proxy servers add all its current connections (including stuck ones
@@ -53,9 +64,21 @@ cmd_on() {
   if (( LOCAL )); then
     mapfile -t initial < <({
       for ip in "${!KNOWN[@]}"; do printf '%s\n' "${ip%/32}"; done
-      proxy_peers | awk '{print $1}'
+      proxy_all_peers | awk '{print $1}'
     } | awk 'NF' | sort -u)
+    if (( CLOUDFLARE && ${#initial[@]} == 0 )); then
+      # WARP may still be establishing its upstream socket right after connect.
+      for ((i = 0; i < 30; i++)); do
+        sleep 0.1
+        mapfile -t initial < <(proxy_all_peers | awk '{print $1}' | sort -u)
+        (( ${#initial[@]} )) && break
+      done
+    fi
     if (( ${#initial[@]} == 0 )); then
+      (( CLOUDFLARE )) && cf_release_proxy
+      if (( CLOUDFLARE )); then
+        die "no Cloudflare endpoint addresses found for warp-svc. Is Cloudflare One Client connected?"
+      fi
       die "no server addresses found for the process listening on port $PORT. Is the VPN on?"
     fi
   else
@@ -81,7 +104,7 @@ cmd_on() {
     local net="$ip"
     [[ $net == */* ]] || net="$net/32"
     T2P_ARGS+=(--bypass "$net")
-    apply_route "$net"
+    apply_route "$net" || warn "could not add bypass route $net"
     if ! grep -qxF -- "$net" "$routes_tmp" 2>/dev/null; then
       printf '%s\n' "$net" >> "$routes_tmp"
     fi
@@ -104,7 +127,7 @@ cmd_on() {
 
   log "starting tun2proxy ($(mask_url "$PROXY_URL"))"
   start_t2p
-  write_secret_file "$ACTIVE_FILE" "$PROXY_URL"
+  write_secret_file "$ACTIVE_FILE" "$url"
 
   # Wait for the actual event rather than a fixed time: the default route moved to tun.
   # If tun2proxy exited, return immediately without waiting for the timeout.
@@ -170,31 +193,33 @@ cmd_on() {
     local ms=$(( (${EPOCHREALTIME/[.,]/} - ${t0/[.,]/}) / 1000 ))
     printf -v took ' in %d.%d s' $((ms / 1000)) $((ms % 1000 / 100))
   fi
-  ok "enabled$took: all traffic goes through $(mask_url "$PROXY_URL")"
+  ok "enabled$took: all traffic goes through $(mask_url "$url")"
 }
 
 # Restart without restoring zapret; if it fails, restore direct access.
 cmd_restart() {
-  local url=""
+  local url="" rc=0
   [[ -f $ACTIVE_FILE ]] && url="$(<"$ACTIVE_FILE")"
   [[ -n $url ]] || url="$(conf_url)"
   log "restarting tunnel"
   KEEP_ZAPRET=1
   cmd_off
   if ! ( cmd_on "$url" ); then
+    rc=1
     KEEP_ZAPRET=0
     warn "restart failed, restoring direct access"
+    cf_release_proxy
     start_zapret
   fi
   KEEP_ZAPRET=0
+  return "$rc"
 }
 
 cmd_toggle() {
+  lock
   if t2p_running; then
-    lock
     cmd_stop
   else
-    lock
     cmd_on ""
   fi
 }
@@ -211,15 +236,16 @@ cmd_set() {
     fi
   fi
   parse_url "$url" || exit 1
-  conf_put PROXY_URL "$PROXY_URL"
-  ok "saved: $(mask_url "$PROXY_URL")"
+  url="$PROXY_SPEC"
+  conf_put PROXY_URL "$url"
+  ok "saved: $(mask_url "$url")"
   if t2p_running; then
     local a=""
     if [[ -t 0 ]]; then
       read -r -p "The previous proxy is active now. Switch to the new one? [Y/n] " a
     fi
     case "${a:-n}" in
-      [Yy]*|"") cmd_on "$PROXY_URL" ;;
+      [Yy]*|"") cmd_on "$url" ;;
       *)        log "to apply the new proxy: incyTun2proxy on" ;;
     esac
   fi
@@ -370,6 +396,7 @@ cmd_status() {
     printf '{\n'
     printf '  "running": %s,\n' "$( ((running)) && echo true || echo false )"
     printf '  "proxy": "%s",\n' "$(json_escape "$(mask_url "$PROXY_URL")")"
+    printf '  "proxy_provider": %s,\n' "$(json_opt_str "$PROXY_PROVIDER")"
     printf '  "proxy_local": %s,\n' "$( ((LOCAL)) && echo true || echo false )"
     printf '  "proxy_alive": %s,\n' "$( ((proxy_ok)) && echo true || echo false )"
     printf '  "internet": %s,\n' "$( ((net_ok)) && echo true || echo false )"
@@ -396,7 +423,17 @@ cmd_status() {
   else
     printf '%s○%s %stunnel disabled%s\n' "$C_YEL" "$C_RST" "$C_BLD" "$C_RST" >&2
   fi
-  row "proxy" "$(mask_url "$PROXY_URL") ($( (( LOCAL )) && echo local || echo remote ))"
+  row "proxy" "$(mask_url "${PROXY_SPEC:-$PROXY_URL}") ($( (( LOCAL )) && echo local || echo remote ))"
+  if (( CLOUDFLARE )); then
+    if cf_available; then
+      local cf_mode cf_state
+      cf_mode="$(cf_operation_mode)"
+      if cf_connected; then cf_state="connected"; else cf_state="disconnected"; fi
+      row "cloudflare" "$cf_state${cf_mode:+, mode $cf_mode}"
+    else
+      row "cloudflare" "warp-cli not found"
+    fi
+  fi
   if (( running )); then
     row "tun2proxy" "running (pid $pid${t2pver:+, $t2pver})"
     row "sessions" "$sessions"

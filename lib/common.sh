@@ -65,6 +65,8 @@ T2P_LIBC="${T2P_LIBC:-musl}"
 
 # Parsed proxy values (filled by parse_url)
 SCHEME="" HOST="" PORT="" LOCAL=0 PROXY_URL="" CURL_PROXY=""
+# Proxy provider: empty for a regular proxy, "cloudflare" for Cloudflare One Client.
+PROXY_PROVIDER="" PROXY_SPEC="" CLOUDFLARE=0
 # Default route before the tunnel is enabled (filled by detect_gw)
 GW="" DEV=""
 # tun2proxy launch command (filled by cmd_on)
@@ -128,18 +130,19 @@ state_add_line() {
   if [[ -f $file ]] && grep -qxF -- "$line" "$file" 2>/dev/null; then
     return 0
   fi
-  mkdir -p "$(dirname "$file")"
+  mkdir -p "$(dirname "$file")" || return 1
   tmp="$file.tmp.$$"
   {
     [[ -f $file ]] && cat "$file"
     printf '%s\n' "$line"
-  } > "$tmp" && mv -f "$tmp" "$file"
+  } > "$tmp" && mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }
 
 # Atomically write a secrets file (mode 0600).
 write_secret_file() {
   local file="$1" value="$2" tmp
   tmp="$file.tmp.$$"
-  mkdir -p "$(dirname "$file")"
-  ( umask 077; printf '%s\n' "$value" > "$tmp" ) && mv -f "$tmp" "$file"
+  mkdir -p "$(dirname "$file")" || return 1
+  ( umask 077; printf '%s\n' "$value" > "$tmp" ) && mv -f "$tmp" "$file" \
+    || { rm -f "$tmp"; return 1; }
 }

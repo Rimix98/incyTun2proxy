@@ -13,6 +13,8 @@
 #   incyTun2proxy toggle       toggle
 #   incyTun2proxy status [--json] state and checks (--json: for scripts)
 #   incyTun2proxy set [PROXY]  remember the default proxy (prompts without an argument)
+#   incyTun2proxy cloudflare on|off|status|use
+#                              use Cloudflare One Client in SOCKS5 proxy mode
 #   incyTun2proxy restart      restart the tunnel without touching zapret
 #   incyTun2proxy repair       recover networking after a failure (tun, routes, watchdogs)
 #   incyTun2proxy log [-f|--clear] log (/var/log/incyTun2proxy.log); -f follow, --clear truncate
@@ -79,7 +81,7 @@ LIB_DIR="$(_incytun2proxy_find_lib)" || {
 }
 unset _incytun2proxy_script_dir
 
-for _incytun2proxy_module in common config net routes zapret tunnel update commands system; do
+for _incytun2proxy_module in common config net cloudflare routes zapret tunnel update commands system; do
   # shellcheck source=/dev/null
   source "$LIB_DIR/$_incytun2proxy_module.sh"
 done

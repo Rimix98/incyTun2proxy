@@ -9,23 +9,32 @@ active_zapret_units() {
 }
 
 stop_zapret() {
-  : > "$ZAPRET_FILE"
+  # Keep units that were already stopped for this tunnel (e.g. when called
+  # again before start_zapret ran), otherwise they would never be restarted.
   local u
   while read -r u; do
     [[ -n $u ]] || continue
     log "stopping $u"
-    echo "$u" >> "$ZAPRET_FILE"
-    systemctl stop "$u"
+    state_add_line "$ZAPRET_FILE" "$u"
+    systemctl stop "$u" || warn "could not stop $u"
   done < <(active_zapret_units)
 }
 
 start_zapret() {
   [[ -s $ZAPRET_FILE ]] || return 0
-  local u
+  local u failed=()
   while read -r u; do
     [[ -n $u ]] || continue
     log "starting $u"
-    systemctl start "$u"
+    if systemctl start "$u"; then
+      continue
+    fi
+    warn "could not start $u (will retry on next disable)"
+    failed+=("$u")
   done < "$ZAPRET_FILE"
-  rm -f "$ZAPRET_FILE"
+  if (( ${#failed[@]} )); then
+    printf '%s\n' "${failed[@]}" > "$ZAPRET_FILE"
+  else
+    rm -f "$ZAPRET_FILE"
+  fi
 }

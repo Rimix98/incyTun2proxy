@@ -15,6 +15,8 @@ export INCYTUN2PROXY_COMPAT_AUTO="$TMP/install/bin/incyTun2proxy-auto"
 export INCYTUN2PROXY_UNIT_DIR="$TMP/unit"
 export INCYTUN2PROXY_SHARE="$TMP/share"
 export INCYTUN2PROXY_INSTALL_LIB_DIR="$TMP/install/lib/incyTun2proxy"
+export INCYTUN2PROXY_T2P_DIR="$TMP/t2p-bin"
+export INCYTUN2PROXY_T2P_BACKUP="$TMP/install/lib/incyTun2proxy/tun2proxy.bak"
 export IP_LOG="$TMP/ip.log"
 mkdir -p "$INCYTUN2PROXY_STATE_DIR" "$TMP/bin"
 : > "$IP_LOG"
@@ -55,6 +57,9 @@ case " $* " in
   *" -tnpH "*)
     if [[ -n ${FAKE_SS_CONNS:-} ]]; then printf '%s\n' "$FAKE_SS_CONNS"; fi
     exit 0 ;;
+  *" -unpH "*)
+    if [[ -n ${FAKE_SS_UDP_CONNS:-} ]]; then printf '%s\n' "$FAKE_SS_UDP_CONNS"; fi
+    exit 0 ;;
   *) exit 0 ;;
 esac
 STUB
@@ -89,8 +94,61 @@ esac
 STUB
 chmod +x "$TMP/bin/systemctl"
 
+# warp-cli stub: tracks mode, proxy port and connection state in files.
+export CF_STUB_DIR="$TMP/cf"
+mkdir -p "$CF_STUB_DIR"
+cat > "$TMP/bin/warp-cli" <<'STUB'
+#!/usr/bin/env bash
+dir="${CF_STUB_DIR:?}"
+json=0
+args=()
+for a in "$@"; do
+  case "$a" in
+    --accept-tos|--no-ansi) ;;
+    -j) json=1 ;;
+    *) args+=("$a") ;;
+  esac
+done
+cmd="${args[0]:-}"
+mode="$(cat "$dir/mode" 2>/dev/null || echo warp)"
+connected=0
+[[ -f "$dir/connected" ]] && connected=1
+case "$cmd" in
+  settings)
+    if (( json )); then
+      if [[ -f "$dir/port" ]]; then
+        printf '{"settings":{"operation_mode":"%s","proxy_port":%s}}\n' "$mode" "$(cat "$dir/port")"
+      else
+        printf '{"settings":{"operation_mode":"%s"}}\n' "$mode"
+      fi
+    else
+      printf 'Operation mode: %s\n' "$mode"
+      if [[ -f "$dir/port" ]]; then printf 'Proxy port: %s\n' "$(cat "$dir/port")"; fi
+    fi ;;
+  status)
+    if (( connected )); then
+      if (( json )); then printf '{"status":"Connected"}\n'; else printf 'Status update: Connected\n'; fi
+    else
+      if (( json )); then printf '{"status":"Disconnected"}\n'; else printf 'Status update: Disconnected\n'; fi
+    fi ;;
+  mode|set-mode)
+    printf '%s\n' "${args[1]:-}" > "$dir/mode" ;;
+  proxy|set-proxy-port)
+    if [[ ${args[1]:-} == port ]]; then printf '%s\n' "${args[2]:-}" > "$dir/port"; else printf '%s\n' "${args[1]:-}" > "$dir/port"; fi ;;
+  connect)
+    : > "$dir/connected" ;;
+  disconnect)
+    rm -f "$dir/connected" ;;
+  --version|-V)
+    echo "warp-cli 2026.1.0" ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$TMP/bin/warp-cli"
+
 export PATH="$TMP/bin:$PATH"
-export FAKE_SS_CONNS="" FAKE_SS_LISTEN="" FAKE_SS_LISTEN_PROC=""
+export INCYTUN2PROXY_WARP_CLI="$TMP/bin/warp-cli"
+export FAKE_SS_CONNS="" FAKE_SS_UDP_CONNS="" FAKE_SS_LISTEN="" FAKE_SS_LISTEN_PROC=""
 export FAKE_CURL_RC=0 FAKE_ZAPRET_UNITS="" FAKE_SYSTEMCTL_ACTIVE="" FAKE_SYSTEMCTL_ENABLED=""
 
 # shellcheck source=/dev/null
@@ -110,6 +168,31 @@ assert_eq "$HOST" "1.2.3.4"
 assert_eq "$LOCAL" "0"
 assert_eq "$(mask_url "$PROXY_URL")" "socks5://***@1.2.3.4:1080"
 if parse_url "not a proxy" 2>/dev/null; then fail "parse_url accepted invalid URL"; fi
+parse_url cloudflare
+assert_eq "$PROXY_URL" "socks5://127.0.0.1:40000"
+assert_eq "$PROXY_SPEC" "cloudflare://40000"
+assert_eq "$PROXY_PROVIDER" "cloudflare"
+assert_eq "$CLOUDFLARE" "1"
+assert_eq "$LOCAL" "1"
+assert_eq "$CURL_PROXY" "socks5h://127.0.0.1:40000"
+parse_url "warp://127.0.0.1:41000"
+assert_eq "$PORT" "41000"
+assert_eq "$PROXY_URL" "socks5://127.0.0.1:41000"
+if parse_url "cloudflare://70000" 2>/dev/null; then fail "parse_url accepted invalid Cloudflare port"; fi
+# A failed parse must not leak the previous provider state.
+assert_eq "$CLOUDFLARE" "0"
+assert_eq "$PROXY_PROVIDER" ""
+assert_eq "$PROXY_SPEC" ""
+parse_url 10808
+assert_eq "$CLOUDFLARE" "0"
+assert_eq "$PROXY_PROVIDER" ""
+if parse_url "socks5://127.0.0.1:0" 2>/dev/null; then fail "parse_url accepted port 0"; fi
+if parse_url "socks5://127.0.0.1:65536" 2>/dev/null; then fail "parse_url accepted port 65536"; fi
+parse_url "socks5://127.0.0.1:65535"
+assert_eq "$PORT" "65535"
+parse_url "socks5://127.0.0.1:00080"
+assert_eq "$PORT" "80"
+parse_url 10808
 pass "parse_url and mask_url"
 
 # --- config read/write ----------------------------------------------------
@@ -120,6 +203,105 @@ conf_put T2P_VERSION "1.2.3"
 assert_eq "$(conf_get PROXY_URL)" "socks5://127.0.0.1:10808"
 assert_eq "$(conf_get T2P_VERSION)" "1.2.3"
 pass "conf_get/conf_put keep other keys"
+
+printf '  VERBOSITY=debug \t# inline comment\r\n' >> "$CONF_FILE"
+assert_eq "$(conf_get VERBOSITY)" "debug"
+conf_put VERBOSITY "warn"
+assert_eq "$(conf_get VERBOSITY)" "warn"
+assert_eq "$(conf_get PROXY_URL)" "socks5://127.0.0.1:10808"
+conf_put VERBOSITY ""
+assert_eq "$(conf_get VERBOSITY)" ""
+pass "conf_get trims whitespace, CR and inline comments"
+
+# --- Cloudflare One Client proxy mode lifecycle ---------------------------
+FAKE_SYSTEMCTL_ACTIVE=0
+printf 'warp\n' > "$CF_STUB_DIR/mode"
+: > "$CF_STUB_DIR/connected"
+rm -f "$CF_STATE_FILE" "$CF_STUB_DIR/port"
+parse_url cloudflare
+FAKE_SS_LISTEN='LISTEN 0 128 127.0.0.1:40000 0.0.0.0:*'
+cf_prepare_proxy >/dev/null 2>&1 || fail "cf_prepare_proxy failed"
+assert_eq "$(cat "$CF_STUB_DIR/mode")" "proxy"
+assert_eq "$(cat "$CF_STUB_DIR/port")" "40000"
+[[ -f $CF_STUB_DIR/connected ]] || fail "cf_prepare_proxy did not connect WARP"
+assert_eq "$(cf_state_get mode)" "warp"
+assert_eq "$(cf_state_get connected)" "1"
+cf_client_up || fail "cf_client_up is false for connected WARP"
+cf_release_proxy
+assert_eq "$(cat "$CF_STUB_DIR/mode")" "warp"
+[[ -f $CF_STUB_DIR/connected ]] || fail "cf_release_proxy did not restore connected state"
+[[ ! -e $CF_STATE_FILE ]] || fail "cf_release_proxy left state file"
+# Previously disconnected client stays disconnected after release.
+printf 'doh\n' > "$CF_STUB_DIR/mode"
+rm -f "$CF_STUB_DIR/connected"
+parse_url cloudflare
+cf_prepare_proxy >/dev/null 2>&1 || fail "cf_prepare_proxy failed from disconnected state"
+cf_release_proxy
+assert_eq "$(cat "$CF_STUB_DIR/mode")" "doh"
+[[ ! -f $CF_STUB_DIR/connected ]] || fail "cf_release_proxy left WARP connected"
+# Previous proxy mode with a disconnected client is restored as proxy+disconnected.
+printf 'proxy\n' > "$CF_STUB_DIR/mode"
+rm -f "$CF_STUB_DIR/connected" "$CF_STATE_FILE"
+parse_url cloudflare
+cf_prepare_proxy >/dev/null 2>&1 || fail "cf_prepare_proxy failed from proxy mode"
+[[ -f $CF_STUB_DIR/connected ]] || fail "cf_prepare_proxy did not connect proxy mode"
+cf_release_proxy
+assert_eq "$(cat "$CF_STUB_DIR/mode")" "proxy"
+[[ ! -f $CF_STUB_DIR/connected ]] || fail "cf_release_proxy did not disconnect restored proxy mode"
+# Previous connected state is restored even if WARP dropped while the tunnel ran.
+printf 'warp\n' > "$CF_STUB_DIR/mode"
+: > "$CF_STUB_DIR/connected"
+rm -f "$CF_STATE_FILE"
+parse_url cloudflare
+cf_prepare_proxy >/dev/null 2>&1 || fail "cf_prepare_proxy failed for reconnect test"
+rm -f "$CF_STUB_DIR/connected"
+cf_release_proxy
+assert_eq "$(cat "$CF_STUB_DIR/mode")" "warp"
+[[ -f $CF_STUB_DIR/connected ]] || fail "cf_release_proxy did not reconnect WARP"
+# A previous custom proxy port is restored after a tunnel on another port.
+printf 'warp\n' > "$CF_STUB_DIR/mode"
+: > "$CF_STUB_DIR/connected"
+printf '40000\n' > "$CF_STUB_DIR/port"
+rm -f "$CF_STATE_FILE"
+parse_url "cloudflare://40001"
+cf_prepare_proxy >/dev/null 2>&1 || fail "cf_prepare_proxy failed for custom port"
+assert_eq "$(cat "$CF_STUB_DIR/port")" "40001"
+cf_release_proxy
+assert_eq "$(cat "$CF_STUB_DIR/port")" "40000"
+assert_eq "$(cat "$CF_STUB_DIR/mode")" "warp"
+rm -f "$CF_STUB_DIR/port"
+parse_url 10808
+pass "Cloudflare One Client proxy mode prepare and restore"
+
+# --- Cloudflare UDP endpoints are learned as bypass routes ----------------
+FAKE_SS_LISTEN_PROC='LISTEN 0 128 127.0.0.1:40000 0.0.0.0:* users:(("warp-svc",pid=111,fd=4))'
+FAKE_SS_UDP_CONNS='ESTAB 0 0 192.168.1.157:51820 162.159.192.1:2408 users:(("warp-svc",pid=111,fd=5))
+ESTAB 0 0 192.168.1.157:51821 192.168.1.10:53 users:(("warp-svc",pid=111,fd=6))
+ESTAB 0 0 192.168.1.157:51822 100.100.1.1:53 users:(("warp-svc",pid=111,fd=7))'
+CLOUDFLARE=1
+udp_peers="$(proxy_udp_peers)"
+[[ $udp_peers == *"162.159.192.1 192.168.1.157"* ]] || fail "proxy_udp_peers missed WARP endpoint: $udp_peers"
+if [[ $udp_peers == *"192.168.1.10"* ]]; then fail "proxy_udp_peers included a private address"; fi
+if [[ $udp_peers == *"100.100.1.1"* ]]; then fail "proxy_udp_peers included a CGNAT address"; fi
+rm -f "$KNOWN_FILE" "$ROUTES_FILE"
+KNOWN=()
+PROXY_NAME=""
+GW="192.168.1.1"
+DEV="eth0"
+FAKE_SS_CONNS=""
+learn_bypass 2>/dev/null
+grep -qxF '162.159.192.1/32' "$KNOWN_FILE" || fail "learn_bypass did not persist WARP UDP endpoint"
+grep -qxF '162.159.192.1/32' "$ROUTES_FILE" || fail "learn_bypass did not add WARP UDP route"
+# UDP sockets bound to the tun address are leaks too.
+PROXY_NAME="warp-svc"
+FAKE_SS_UDP_CONNS='ESTAB 0 0 10.0.0.33:51820 162.159.192.1:2408 users:(("warp-svc",pid=111,fd=5))'
+leaks="$(leak_sockets)"
+[[ $leaks == *"10.0.0.33:51820 162.159.192.1:2408"* ]] || fail "leak_sockets missed WARP UDP leak: $leaks"
+CLOUDFLARE=0
+PROXY_NAME=""
+FAKE_SS_UDP_CONNS=""
+FAKE_SS_LISTEN_PROC=""
+pass "Cloudflare UDP endpoints are bypassed"
 
 # --- bypass addresses persist across reload -------------------------------
 : > "$IP_LOG"
@@ -188,9 +370,23 @@ conf_put MTU ""
 conf_put T2P_EXTRA_ARGS ""
 pass "t2p_version and t2p_extra_args"
 
+# --- update checksum extraction and options -------------------------------
+json_compact='{"assets":[{"name":"tun2proxy-x86_64-unknown-linux-musl.zip","digest":"sha256:ABCDEF0123"}]}'
+assert_eq "$(parse_github_asset_digest "$json_compact" "tun2proxy-x86_64-unknown-linux-musl.zip")" "abcdef0123"
+json_pretty='{
+  "assets": [
+    {"name": "other.zip", "digest": "sha256:1111"},
+    {"name": "tun2proxy-x86_64-unknown-linux-musl.zip", "size": 1, "digest": "sha256:2222AAAA"}
+  ]
+}'
+assert_eq "$(parse_github_asset_digest "$json_pretty" "tun2proxy-x86_64-unknown-linux-musl.zip")" "2222aaaa"
+cmd_update --help 2>&1 | grep -q -- '--allow-unverified' || fail "update help lacks --allow-unverified"
+pass "update checksum parsing and flags"
+
 # --- usage exposes repair command ----------------------------------------
 usage 2>&1 | grep -q 'incyTun2proxy repair' || fail "usage has no repair command"
-pass "usage lists repair command"
+usage 2>&1 | grep -q 'cloudflare' || fail "usage has no Cloudflare One Client command"
+pass "usage lists repair and cloudflare commands"
 
 # --- cleanup keeps known addresses but clears active routes ---------------
 printf '10.20.30.40/32\n' > "$ROUTES_FILE"
@@ -198,6 +394,28 @@ cleanup_net >/dev/null 2>&1 || true
 [[ ! -e $ROUTES_FILE ]] || fail "ROUTES_FILE was not removed by cleanup_net"
 [[ -s $KNOWN_FILE ]] || fail "KNOWN_FILE was removed by cleanup_net"
 pass "cleanup_net clears active state and preserves known addresses"
+
+# --- cleanup_resolv_conf finds bind mounts and symlink targets ------------
+(
+  INCYTUN2PROXY_MOUNTINFO="$TMP/mountinfo"
+  ULOG="$TMP/umount.log"; : > "$ULOG"
+  readlink() { printf '/run/systemd/resolve/stub-resolv.conf'; }
+  umount() { printf '%s\n' "$*" >> "$ULOG"; return 0; }
+  ip() { return 0; }
+  ROUTES_FILE="$TMP/no-routes"
+  printf '36 25 0:33 / /etc/resolv.conf rw - tmpfs tmpfs rw\n' > "$INCYTUN2PROXY_MOUNTINFO"
+  cleanup_net
+  grep -qxF '/etc/resolv.conf' "$ULOG" || fail "cleanup_net missed bind-mounted resolv.conf"
+  : > "$ULOG"
+  printf '36 25 0:33 / /run/systemd/resolve/stub-resolv.conf rw - tmpfs tmpfs rw\n' > "$INCYTUN2PROXY_MOUNTINFO"
+  cleanup_net
+  grep -qxF '/run/systemd/resolve/stub-resolv.conf' "$ULOG" || fail "cleanup_net missed resolv.conf symlink target"
+  : > "$ULOG"
+  printf '36 25 0:33 / / rw - ext4 /dev/sda1 rw\n' > "$INCYTUN2PROXY_MOUNTINFO"
+  cleanup_net
+  [[ ! -s $ULOG ]] || fail "cleanup_net unmounted an unrelated mount"
+)
+pass "cleanup_net unmounts tunnel resolv.conf safely"
 
 # --- atomic state helpers -------------------------------------------------
 state_add_line "$TMP/state-test" "alpha"
@@ -283,6 +501,63 @@ kill "$new_pid" 2>/dev/null || true
 rm -f "$GUARD_PID_FILE" "$HEALTH_PID_FILE" "$WD_FILE"
 pass "watchdog liveness and restart helpers"
 
+# --- recover() defers to a stop/manual-off marker -------------------------
+rm -f "$RESTARTS_FILE" "$WEDGE_FILE"
+: > "$WATCH_STOP_FILE"
+recover 2>/dev/null
+[[ ! -e $RESTARTS_FILE ]] || fail "recover restarted despite the watcher stop marker"
+rm -f "$WATCH_STOP_FILE" "$MANUAL_FILE"
+: > "$MANUAL_FILE"
+recover 2>/dev/null
+[[ ! -e $RESTARTS_FILE ]] || fail "recover restarted despite manual-off"
+rm -f "$MANUAL_FILE"
+pass "recover honors stop and manual-off markers"
+
+# --- health watcher does not wedge after a proxy outage -------------------
+(
+  WEDGE_FILE="$TMP/health-wedge"; rm -f "$WEDGE_FILE"
+  PCOUNT="$TMP/health-p"; TCOUNT="$TMP/health-t"; SCOUNT="$TMP/health-s"
+  : > "$PCOUNT"; : > "$TCOUNT"; : > "$SCOUNT"
+  HEALTH_INTERVAL=0 PROXY_FAIL_LIMIT=9 TUNNEL_FAIL_LIMIT=3
+  sleep() {
+    local n=$(( $(<"$SCOUNT") + 1 ))
+    printf '%s\n' "$n" > "$SCOUNT"
+    if (( n > 4 )); then kill -TERM "$BASHPID"; fi
+    return 0
+  }
+  ensure_guard_watcher() { return 0; }
+  proxy_alive() {
+    local n=$(( $(<"$PCOUNT") + 1 ))
+    printf '%s\n' "$n" > "$PCOUNT"
+    (( n > 2 ))   # fail the first two checks, then recover
+  }
+  tunnel_ok() {
+    local n=$(( $(<"$TCOUNT") + 1 ))
+    printf '%s\n' "$n" > "$TCOUNT"
+    return 1      # tunnel check fails on every attempt
+  }
+  health_loop & hp=$!
+  wait "$hp" 2>/dev/null || true
+  [[ ! -e $WEDGE_FILE ]] || fail "health_loop wedged the tunnel after tunnel failures during a proxy outage"
+)
+pass "health watcher ignores tunnel failures during a proxy outage"
+
+# --- zapret units survive repeated stops and failed starts ----------------
+rm -f "$ZAPRET_FILE"
+printf 'zapret-tcp.service\n' > "$ZAPRET_FILE"
+FAKE_ZAPRET_UNITS=""
+stop_zapret 2>/dev/null
+grep -qxF 'zapret-tcp.service' "$ZAPRET_FILE" || fail "stop_zapret dropped previously saved units"
+systemctl() { return 1; }
+start_zapret 2>/dev/null || true
+grep -qxF 'zapret-tcp.service' "$ZAPRET_FILE" || fail "failed zapret start lost the unit"
+unset -f systemctl
+systemctl() { return 0; }
+start_zapret 2>/dev/null
+[[ ! -e $ZAPRET_FILE ]] || fail "successful zapret start left unit file behind"
+unset -f systemctl
+pass "zapret unit state is preserved until restart succeeds"
+
 # --- status --json and log --clear ---------------------------------------
 LOG_FILE="$TMP/status.log"
 printf '10.20.30.40/32\n' > "$ROUTES_FILE"
@@ -305,6 +580,7 @@ d = json.load(sys.stdin)
 assert d["running"] is True
 assert d["proxy_alive"] is True
 assert d["internet"] is True
+assert d["proxy_provider"] is None
 assert d["sessions"] == 1, d["sessions"]
 assert d["session_limit_warnings"] == 1
 assert d["bypass_routes"] == ["10.20.30.40/32"]
@@ -342,17 +618,38 @@ cmd_repair >/dev/null 2>&1
 [[ -s $KNOWN_FILE ]] || fail "repair dropped known addresses"
 pass "repair clears stale runtime state and preserves known addresses"
 
+# --- install keeps the Cloudflare proxy spec ------------------------------
+cat > "$TMP/bin/tun2proxy-bin" <<'STUB'
+#!/usr/bin/env bash
+if [[ ${1:-} == --version ]]; then echo "tun2proxy 9.9.9"; exit 0; fi
+exit 0
+STUB
+chmod +x "$TMP/bin/tun2proxy-bin"
+cmd_install cloudflare >/dev/null 2>&1 || fail "cmd_install cloudflare failed"
+assert_eq "$(conf_get PROXY_URL)" "cloudflare://40000"
+rm -f "$TMP/bin/tun2proxy-bin"
+pass "install saves the Cloudflare proxy spec"
+
 # --- uninstall --purge removes state as well -----------------------------
-mkdir -p "$(dirname "$INSTALL_BIN")" "$(dirname "$UNIT_FILE")" "$SHARE_DIR"
+mkdir -p "$(dirname "$INSTALL_BIN")" "$(dirname "$UNIT_FILE")" "$SHARE_DIR" "$INSTALL_LIB_DIR"
 printf '#!/bin/sh\n' > "$INSTALL_BIN"
 printf '[Unit]\n' > "$UNIT_FILE"
+printf '# module\n' > "$INSTALL_LIB_DIR/cloudflare.sh"
 printf 'old\n' > "$CONF_FILE"
 printf 'old\n' > "$LOG_FILE"
+conf_put T2P_BIN "$T2P_TARGET"
+mkdir -p "$(dirname "$T2P_TARGET")" "$(dirname "$T2P_BACKUP")"
+printf '#!/bin/sh\n' > "$T2P_TARGET"
+printf 'backup\n' > "$T2P_BACKUP"
+printf '1.0.0\n' > "$T2P_BACKUP.version"
 mkdir -p "$STATE_DIR"
 printf 'state\n' > "$STATE_DIR/known.addrs"
 cmd_uninstall --purge >/dev/null 2>&1
 [[ ! -e $INSTALL_BIN && ! -e $UNIT_FILE && ! -e $CONF_FILE && ! -e $LOG_FILE ]] \
   || fail "uninstall --purge left files behind"
+[[ ! -e $T2P_TARGET && ! -e $T2P_BACKUP && ! -e $T2P_BACKUP.version ]] \
+  || fail "uninstall --purge left tun2proxy files behind"
+[[ ! -e $INSTALL_LIB_DIR/cloudflare.sh ]] || fail "uninstall left cloudflare module behind"
 [[ ! -e $STATE_DIR ]] || fail "uninstall --purge left state dir behind"
 pass "uninstall --purge removes state directory"
 

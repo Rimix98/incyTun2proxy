@@ -3,24 +3,62 @@
 
 # ---------- proxy and settings ----------
 
+# Port numbers 1..65535 (leading zeros allowed); guards against overflow.
+valid_port() {
+  local p="$1"
+  p="${p#"${p%%[!0]*}"}"
+  [[ -n $p && ${#p} -le 5 ]] && (( 10#$p >= 1 && 10#$p <= 65535 ))
+}
+
 parse_url() {
   local url="$1"
+  SCHEME="" HOST="" PORT="" LOCAL=0 PROXY_URL="" CURL_PROXY=""
+  PROXY_PROVIDER="" PROXY_SPEC="" CLOUDFLARE=0
+  # Cloudflare One Client (WARP) proxy mode: "cloudflare", "warp",
+  # "cloudflare://[127.0.0.1:]port". incyTun2proxy switches WARP into proxy
+  # mode and connects it automatically when the tunnel starts.
+  case "${url,,}" in
+    cloudflare|warp|cf) url="cloudflare://" ;;
+  esac
+  if [[ $url =~ ^(cloudflare|warp)://((127\.0\.0\.1):)?([0-9]*)/?$ ]]; then
+    port="${BASH_REMATCH[4]:-40000}"
+    if ! valid_port "$port"; then
+      err "cannot parse proxy: invalid Cloudflare proxy port: $port"
+      return 1
+    fi
+    SCHEME="socks5"
+    HOST="127.0.0.1"
+    PORT="$((10#$port))"
+    PROXY_PROVIDER="cloudflare"
+    CLOUDFLARE=1
+    PROXY_SPEC="cloudflare://$PORT"
+    PROXY_URL="socks5://127.0.0.1:$PORT"
+    CURL_PROXY="socks5h://127.0.0.1:$PORT"
+    LOCAL=1
+    return 0
+  fi
   # Short forms: 10808 and host:port
   if [[ $url =~ ^[0-9]{2,5}$ ]]; then
     url="socks5://127.0.0.1:$url"
   elif [[ $url != *://* ]]; then
     url="socks5://$url"
   fi
-  local re='^(socks5|socks4|http)://(([^@/]+)@)?([^:/@]+):([0-9]+)/?$'
+  local re='^(socks5|socks4|http)://(([^@/]+)@)?([^:/@[:space:]]+):([0-9]+)/?$'
   if [[ ! $url =~ $re ]]; then
     err "cannot parse proxy: $(mask_url "$url")"
-    log "format: 10808, host:port, socks5://[user:pass@]host:port, socks4://host:port or http://host:port (IPv6 is not supported)"
+    log "format: 10808, host:port, socks5://[user:pass@]host:port, socks4://host:port, http://host:port or cloudflare://[port] (IPv6 is not supported)"
     return 1
   fi
   SCHEME="${BASH_REMATCH[1]}"
   HOST="${BASH_REMATCH[4]}"
   PORT="${BASH_REMATCH[5]}"
+  if ! valid_port "$PORT"; then
+    err "cannot parse proxy: invalid port: $PORT"
+    return 1
+  fi
+  PORT=$((10#${PORT#"${PORT%%[!0]*}"}))
   PROXY_URL="$url"
+  PROXY_SPEC="$url"
   case "$SCHEME" in
     socks5) CURL_PROXY="${url/socks5:/socks5h:}" ;;
     socks4) CURL_PROXY="${url/socks4:/socks4a:}" ;;
@@ -38,25 +76,41 @@ conf_get() {
   local k="$1" l v=""
   [[ -f $CONF_FILE ]] || return 0
   while IFS= read -r l; do
-    [[ $l == "$k="* ]] && v="${l#*=}"
+    l="${l%$'\r'}"
+    l="${l#"${l%%[![:space:]]*}"}"
+    [[ $l == "$k="* ]] || continue
+    v="${l#*=}"
+    while [[ $v == [[:space:]]* ]]; do v="${v#?}"; done
+    while [[ $v == *[[:space:]] ]]; do v="${v%?}"; done
+    if [[ $v =~ ^(.*[^[:space:]])[[:space:]]+#.*$ ]]; then
+      v="${BASH_REMATCH[1]}"
+    elif [[ $v =~ ^#.*$ ]]; then
+      v=""
+    fi
   done < "$CONF_FILE"
   printf '%s' "$v"
 }
 
 conf_put() {
-  local k="$1" v="$2" l tmp="$CONF_FILE.tmp.$$"
-  (
+  local k="$1" v="$2" l tl tmp="$CONF_FILE.tmp.$$"
+  mkdir -p "$(dirname "$CONF_FILE")" || return 1
+  if ! (
     umask 077
     {
       if [[ -f $CONF_FILE ]]; then
         while IFS= read -r l; do
-          [[ $l == "$k="* ]] || printf '%s\n' "$l"
+          l="${l%$'\r'}"
+          tl="${l#"${l%%[![:space:]]*}"}"
+          [[ $tl == "$k="* ]] || printf '%s\n' "$l"
         done < "$CONF_FILE"
       fi
       printf '%s=%s\n' "$k" "$v"
     } > "$tmp"
-  )
-  mv -f "$tmp" "$CONF_FILE"
+  ); then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$CONF_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 conf_url() {
